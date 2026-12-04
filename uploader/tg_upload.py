@@ -79,8 +79,8 @@ FORCE_DOCUMENT = os.environ.get("TG_FORCE_DOCUMENT", "1") not in ("0", "false", 
 SKIP_HIDDEN = os.environ.get("TG_SKIP_HIDDEN", "1") not in ("0", "false", "no")
 DIR_MARKER = "📁 {path}"                        # 每个目录前的分隔消息
 PART_FMT = "{name}.part{n:03d}"
-CONNS = int(os.environ.get("TG_CONNS", "6"))     # 并发连接数（>10MB 的文件分块并行上传；1=关闭）
-BIG_THRESHOLD = 10 * 1024 * 1024                 # Telegram 的 saveBigFilePart 分界
+CONNS = int(os.environ.get("TG_CONNS", "6"))     # 并发连接数（>1MB 的文件分块并行上传；1=关闭）
+BIG_THRESHOLD = int(os.environ.get("TG_BIG_THRESHOLD", str(1 * 1024 * 1024)))  # 超过该大小走分块并行（默认 1MB）
 CHUNK = 512 * 1024                               # 分块大小
 # =========================================================================================
 

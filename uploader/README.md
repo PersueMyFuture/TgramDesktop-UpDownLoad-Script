@@ -87,7 +87,8 @@
 | TG_STATE | — | 续传记录 | ./upload_state.jsonl |
 | TG_PART_DIR | — | 分卷临时目录 | ./parts |
 | TG_LIMIT | --limit | 单文件上限（字节） | 1.9 GiB |
-| TG_CONNS | --conns | 大文件并行连接数（1=关闭） | 6 |
+| TG_CONNS | --conns | 分块并行连接数（1=关闭） | 6 |
+| TG_BIG_THRESHOLD | — | 走分块并行的最小字节数 | 1048576 |
 | TG_FORCE_DOCUMENT | --as-media 取反 | 1=按原文件发送，保原名原字节 | 1 |
 | TG_SKIP_HIDDEN | — | 1=跳过 . 开头的隐藏文件 | 1 |
 | TG_PROXY | — | MTProxy：host:port:secret[:sni] | 空=直连 |
@@ -103,7 +104,7 @@
 3. 先发 “源目录名-目录树.md” 和 “源目录名-清单.csv”（已发过则跳过）。
 4. 每个目录先发 “📁 相对/路径” 并置顶（保留之前的置顶），再按文件名顺序上传。
 5. 超过 TG_LIMIT 的文件切成 原名.partNNN，逐卷上传后删除临时卷。
-6. 大文件多连接并行；小文件普通上传。
+6. >1MB 的文件按 512KB 分块、多连接并行；<1MB 普通上传。
 7. 每条成功记录写入状态文件，重跑自动续传。
 8. FloodWait 自动等待，网络错误指数退避；--shutdown 时全部完成后倒计时关机。
 
@@ -111,7 +112,7 @@
 
 - **缺少 API 凭据**：按“首次配置”申请并设置 TG_API_ID / TG_API_HASH。
 - **连接超时**：Telegram 直连在部分网络不可用，换 MTProxy/SOCKS 或换线路；程序会自动退避重试。
-- **上传很慢**：非 Premium 账号存在账号级限速；可调大 --conns，但最终受线路与账号限制。
+- **上传很慢**：非 Premium 账号存在账号级限速；>1MB 文件默认已分块并行，可调大 --conns，但最终受线路与账号限制。
 - **database is locked**：同一个 session 被两个进程同时使用，不要并发跑两个上传任务。
 - **置顶没有生效**：普通私聊、小群或权限不足时会失败，不影响文件上传。
 - **关机没执行**：桌面环境的 polkit 可能拒绝；可手动关机，或用 TG_SHUTDOWN_CMD 指定命令。
