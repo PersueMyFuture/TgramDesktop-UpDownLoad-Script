@@ -198,16 +198,10 @@ def write_temp(name, text):
     return path
 
 
-async def pin_message(client, ent, mid, prev=None):
-    """把新目录标记置顶，并取消上一个目录标记的置顶。"""
+async def pin_message(client, ent, mid):
+    """把目录标记置顶；不取消之前置顶的标记。"""
     if not PIN_MARKERS or not mid:
         return
-    if prev:
-        try:
-            await client(functions.messages.UpdatePinnedMessageRequest(
-                peer=ent, id=prev, silent=True, unpin=True))
-        except Exception as e:
-            log(f"  取消旧置顶失败（忽略）：{type(e).__name__}: {str(e)[:80]}")
     try:
         await client(functions.messages.UpdatePinnedMessageRequest(
             peer=ent, id=mid, silent=True, pm_oneside=True))
@@ -743,11 +737,7 @@ async def upload_all(clients, ent, src, groups, total_bytes, state_path, yes=Fal
                 mid = await send_text(client, ent, DIR_MARKER.format(path=rel))
                 save_state(sf, key=marker_key, id=mid, ts=time.time(), kind="text", text=rel)
                 done[marker_key] = {"key": marker_key, "id": mid}
-                prev_pin = done.get("pin:last", {}).get("id")
-                await pin_message(client, ent, mid, prev_pin)
-                if PIN_MARKERS and mid:
-                    save_state(sf, key="pin:last", id=mid, ts=time.time(), kind="pin")
-                    done["pin:last"] = {"key": "pin:last", "id": mid}
+                await pin_message(client, ent, mid)
             for name in files:
                 relpath = os.path.join(rel, name) if rel else name
                 p = os.path.join(d, name)
