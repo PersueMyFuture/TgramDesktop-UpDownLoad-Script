@@ -1,0 +1,8 @@
+# 可选方案：不使用内置 vendor/ 时，按本文件安装依赖（需要联网）
+# 使用内置依赖时无需执行任何 pip 命令
+Telethon==1.46.0
+pyaes==1.6.1
+rsa==4.9.1
+pyasn1==0.6.5
+python-socks==3.2.2
+cryptography>=41        # 可选：装了会更快；不装也能跑（内置纯 Python 兜底）

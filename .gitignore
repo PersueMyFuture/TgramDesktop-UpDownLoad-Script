@@ -1,0 +1,34 @@
+# 登录态与本地配置（绝对不要提交）
+session/
+*.session
+*.session-journal
+config.json
+upload_state.jsonl
+*.state.jsonl
+
+# 分卷临时文件与下载产物
+parts/
+downloads/
+*.part
+*.part[0-9][0-9][0-9]
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 日志与临时文件
+*.log
+*.tmp
+
+# 打包产物
+*.zip
+*.tar.gz
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
