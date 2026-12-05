@@ -17,11 +17,14 @@ import argparse
 import asyncio
 from collections import deque
 import getpass
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +74,7 @@ SHUTDOWN = False
 MAX_FILES = 0
 DRY = False
 PIN = os.environ.get("TG_PIN_MARKERS", "1") != "0"
+PARALLEL = env_int("TG_PARALLEL", 1)
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -142,26 +146,41 @@ def save_state(f, **kw):
     except Exception:
         pass
 
-def split_one(path, idx, size):
+def split_one(path, relpath, idx, size):
     os.makedirs(PART_DIR, exist_ok=True)
     base = os.path.basename(path)
-    safe = base.replace("/", "_")
-    tmp = os.path.join(PART_DIR, f"{idx:03d}_{safe}.part")
+    part_name = f"{base}.part{idx + 1:03d}"
+    digest = hashlib.sha1(relpath.encode("utf-8")).hexdigest()[:10]
+    tmp_dir = tempfile.mkdtemp(prefix=f"{idx:03d}_{digest}_", dir=PART_DIR)
+    tmp = os.path.join(tmp_dir, part_name)
     off = idx * LIMIT
     left = min(LIMIT, size - off)
     if left <= 0:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise ValueError("bad part offset")
-    with open(path, "rb") as src, open(tmp, "wb") as dst:
-        src.seek(off)
-        while left:
-            buf = src.read(min(1024 * 1024, left))
-            if not buf:
-                break
-            dst.write(buf)
-            left -= len(buf)
-    if os.path.getsize(tmp) != min(LIMIT, size - off):
-        raise IOError("part size mismatch")
-    return tmp, f"{base}.part{idx + 1:03d}"
+    try:
+        with open(path, "rb") as src, open(tmp, "wb") as dst:
+            src.seek(off)
+            while left:
+                buf = src.read(min(1024 * 1024, left))
+                if not buf:
+                    break
+                dst.write(buf)
+                left -= len(buf)
+        if os.path.getsize(tmp) != min(LIMIT, size - off):
+            raise IOError("part size mismatch")
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return tmp, part_name
+
+
+def cleanup_part(tmp):
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
 
 def render_tree(src, groups, total_files, total_bytes):
     lines = [
@@ -321,20 +340,119 @@ def build_proxy():
         secret=secret,
     )
 
+class UploadStats:
+    def __init__(self, total_files, total_bytes, remaining, done, state_f):
+        self.total_files = total_files
+        self.total_bytes = total_bytes
+        self.remaining = remaining
+        self.done = done
+        self.state_f = state_f
+        self.new_files = 0
+        self.new_bytes = 0
+        self.t0 = time.time()
+        self.recent = deque(maxlen=20)  # (start_ts, end_ts, size)
+        self.active = 0
+        self.started = 0
+        self.max_reached = False
+        self.stop_event = asyncio.Event()
+
+    def start(self, relpath, size):
+        self.started += 1
+        self.active += 1
+        log(f"[开始 {self.started}/{self.total_files}] {relpath} ({human(size)}) | 并发 {self.active}")
+        return time.time()
+
+    def finish(self, relpath, size, start_ts):
+        file_dt = max(0.001, time.time() - start_ts)
+        file_speed = size / file_dt
+        self.active = max(0, self.active - 1)
+        self.new_files += 1
+        self.new_bytes += size
+        self.remaining = max(0, self.remaining - size)
+        # 秒传文件不代表真实网络速度，不纳入近期窗口
+        if file_dt >= 0.5:
+            self.recent.append((start_ts, time.time(), size))
+        events = list(self.recent)
+        if len(events) > 1:
+            span = max(e for _, e, _ in events) - min(s for s, _, _ in events)
+            recent_speed = sum(sz for _, _, sz in events) / max(0.001, span)
+        elif events:
+            recent_speed = file_speed
+        else:
+            recent_speed = file_speed if file_dt >= 0.5 else (self.new_bytes / max(0.001, time.time() - self.t0))
+        avg_speed = self.new_bytes / max(0.001, time.time() - self.t0)
+        eta = self.remaining / recent_speed if recent_speed > 0 else 0
+        file_speed_text = "秒传" if file_dt < 0.5 else f"{human(file_speed)}/s"
+        log(f"  ✔ 已传 {self.new_files} 个新文件 | 单文件 {file_speed_text} ({human(size)} / {file_dt:.1f}s) | 本轮总平均 {human(avg_speed)}/s | 剩余 {human(self.remaining)} | ETA {fmt_eta(eta)}（按近期 {human(recent_speed)}/s） | 并发 {self.active}")
+        if MAX_FILES and self.new_files >= MAX_FILES and not self.max_reached:
+            self.max_reached = True
+            self.stop_event.set()
+            log(f"达到 --max-files={MAX_FILES}，停止")
+
+async def upload_file(c, chat_id, rel, directory, filename, stats):
+    relpath = os.path.join(rel, filename) if rel else filename
+    fkey = "file:" + relpath
+    if fkey in stats.done or stats.stop_event.is_set():
+        return
+    path = os.path.join(directory, filename)
+    size = os.path.getsize(path)
+    total_parts = math.ceil(size / LIMIT) if size > LIMIT else 1
+    missing = []
+    if size > LIMIT:
+        missing = [i for i in range(total_parts) if f"part:{relpath}:{i + 1}" not in stats.done]
+        if not missing:
+            save_state(stats.state_f, key=fkey, kind="file", path=relpath, size=size, parts=total_parts, ts=time.time())
+            stats.done[fkey] = True
+            return
+    start_ts = stats.start(relpath, size)
+    try:
+        if size > LIMIT:
+            for i in missing:
+                pkey = f"part:{relpath}:{i + 1}"
+                tmp, part_name = await asyncio.to_thread(split_one, path, relpath, i, size)
+                try:
+                    log(f"  分卷 {i + 1}/{total_parts}: {relpath} -> {part_name} ({human(os.path.getsize(tmp))})")
+                    m = await retry_send(f"分卷 {part_name}", lambda tmp=tmp: send_doc(c, chat_id, tmp))
+                    save_state(
+                        stats.state_f, key=pkey, kind="part", path=relpath,
+                        name=part_name, size=os.path.getsize(tmp),
+                        id=getattr(m, "id", None), ts=time.time(),
+                    )
+                    stats.done[pkey] = True
+                finally:
+                    cleanup_part(tmp)
+            save_state(stats.state_f, key=fkey, kind="file", path=relpath, size=size, parts=total_parts, ts=time.time())
+            stats.done[fkey] = True
+        else:
+            m = await retry_send(f"文件 {relpath}", lambda path=path: send_doc(c, chat_id, path))
+            save_state(stats.state_f, key=fkey, kind="file", path=relpath, size=size, id=getattr(m, "id", None), ts=time.time())
+            stats.done[fkey] = True
+    except BaseException:
+        stats.active = max(0, stats.active - 1)
+        log(f"  ✘ 失败: {relpath}")
+        raise
+    stats.finish(relpath, size, start_ts)
+
 async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
-    new_files = 0
-    new_bytes = 0
-    t0 = time.time()
-    recent = deque(maxlen=20)
-    processed = 0
     remaining = 0
     for rr, _dd, ffs in groups:
         for ff in ffs:
             rp = os.path.join(rr, ff) if rr else ff
             if ("file:" + rp) not in done:
                 remaining += os.path.getsize(os.path.join(_dd, ff))
+    stats = UploadStats(total_files, total_bytes, remaining, done, state_f)
+    parallel = max(1, min(PARALLEL, 16))
     log(f"待扫描文件: {total_files} 个, {human(total_bytes)}；状态已有 {len(done)} 条记录")
+    log(f"同一目录内并发 {parallel} 个文件；目录之间串行")
+    sem = asyncio.Semaphore(parallel)
+
+    async def guarded(rel, directory, filename):
+        async with sem:
+            return await upload_file(c, chat_id, rel, directory, filename, stats)
+
     for rel, d, files in groups:
+        if stats.stop_event.is_set():
+            break
         dir_key = "dir:" + (rel or ".")
         if dir_key not in done:
             text = "📁 " + (rel or ".")
@@ -343,73 +461,18 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
             done[dir_key] = True
             log(f"目录标记: {text}")
             await pin_marker(c, chat_id, m, text)
-        for f in files:
-            processed += 1
-            relpath = os.path.join(rel, f) if rel else f
-            fkey = "file:" + relpath
-            path = os.path.join(d, f)
-            size = os.path.getsize(path)
-            if fkey in done:
-                continue
-            log(f"[{processed}/{total_files}] {relpath} ({human(size)})")
-            file_t0 = time.time()
-            if size > LIMIT:
-                total_parts = math.ceil(size / LIMIT)
-                missing = [
-                    i for i in range(total_parts)
-                    if f"part:{relpath}:{i + 1}" not in done
-                ]
-                if not missing:
-                    save_state(state_f, key=fkey, kind="file", path=relpath, size=size, parts=total_parts, ts=time.time())
-                    done[fkey] = True
-                    continue
-                for i in missing:
-                    pkey = f"part:{relpath}:{i + 1}"
-                    tmp, part_name = split_one(path, i, size)
-                    try:
-                        log(f"  分卷 {i + 1}/{total_parts}: {part_name} ({human(os.path.getsize(tmp))})")
-                        m = await retry_send(f"分卷 {part_name}", lambda tmp=tmp: send_doc(c, chat_id, tmp))
-                        save_state(
-                            state_f, key=pkey, kind="part", path=relpath,
-                            name=part_name, size=os.path.getsize(tmp),
-                            id=getattr(m, "id", None), ts=time.time(),
-                        )
-                        done[pkey] = True
-                    finally:
-                        try:
-                            os.remove(tmp)
-                        except OSError:
-                            pass
-                save_state(state_f, key=fkey, kind="file", path=relpath, size=size, parts=total_parts, ts=time.time())
-                done[fkey] = True
-            else:
-                m = await retry_send(f"文件 {relpath}", lambda path=path: send_doc(c, chat_id, path))
-                save_state(state_f, key=fkey, kind="file", path=relpath, size=size, id=getattr(m, "id", None), ts=time.time())
-                done[fkey] = True
-            file_dt = max(0.001, time.time() - file_t0)
-            file_speed = size / file_dt
-            new_files += 1
-            new_bytes += size
-            remaining = max(0, remaining - size)
-            # 秒传文件不代表真实网络速度，不纳入近期窗口
-            if file_dt >= 0.5:
-                recent.append((size, file_dt))
-            if recent:
-                recent_speed = sum(s for s, _ in recent) / max(0.001, sum(d for _, d in recent))
-            else:
-                recent_speed = file_speed
-            avg_speed = new_bytes / max(0.001, time.time() - t0)
-            eta = remaining / recent_speed if recent_speed > 0 else 0
-            file_speed_text = "秒传" if file_dt < 0.5 else f"{human(file_speed)}/s"
-            log(f"  ✔ 已传 {new_files} 个新文件 | 单文件 {file_speed_text} ({human(size)} / {file_dt:.1f}s) | 本轮总平均 {human(avg_speed)}/s | 剩余 {human(remaining)} | ETA {fmt_eta(eta)}（按近期 {human(recent_speed)}/s）")
-            if MAX_FILES and new_files >= MAX_FILES:
-                log(f"达到 --max-files={MAX_FILES}，停止")
-                return new_files, False
-    return new_files, True
+        tasks = [asyncio.create_task(guarded(rel, d, f)) for f in files]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if stats.max_reached:
+            break
+    return stats.new_files, not stats.max_reached
 
 async def main():
     global SRC, CHAT, TOPIC, STATE, PART_DIR, LIMIT, DATA_DIR, CODE_FILE, PASSWORD, PHONE
-    global API_ID, API_HASH, RETRY, RETRY_WAIT, SKIP_HIDDEN, THREAD_ID, SHUTDOWN, MAX_FILES, DRY, PIN
+    global API_ID, API_HASH, RETRY, RETRY_WAIT, SKIP_HIDDEN, THREAD_ID, SHUTDOWN, MAX_FILES, DRY, PIN, PARALLEL
     ap = argparse.ArgumentParser(description="Telegram TDLib 批量上传器（支持论坛话题）")
     ap.add_argument("--src", default=SRC, help="源目录或单个文件")
     ap.add_argument("--chat", default=CHAT, help="目标会话：数字 id、@username、t.me/... 或 me")
@@ -425,6 +488,7 @@ async def main():
     ap.add_argument("--tree-file", default="", help="把目录树写入 .md 文件")
     ap.add_argument("--dry-run", action="store_true", help="只扫描并打印，不登录")
     ap.add_argument("--max-files", type=int, default=0, help="本次最多上传多少个新文件")
+    ap.add_argument("--parallel", type=int, default=PARALLEL, help="同一目录内并发上传文件数（1-16，默认 1；目录之间串行）")
     ap.add_argument("--yes", action="store_true", help="跳过确认")
     ap.add_argument("--shutdown", action="store_true", help="全部完成后自动关机")
     ap.add_argument("--no-pin", action="store_true", help="不置顶目录标记")
@@ -442,6 +506,7 @@ async def main():
     PHONE = args.phone
     CODE_FILE = args.code_file
     MAX_FILES = args.max_files
+    PARALLEL = max(1, min(args.parallel, 16))
     SHUTDOWN = args.shutdown
     DRY = args.dry_run
     PIN = (not args.no_pin) and os.environ.get("TG_PIN_MARKERS", "1") != "0"
@@ -479,7 +544,7 @@ async def main():
     log(f"目录 {len(groups)} 个，文件 {total_files} 个，{human(total_bytes)} ({total_bytes} 字节)")
     log(f"状态记录 {len(done)} 条；待传 {pending} 个文件，{human(pending_bytes)}")
     log(f"目标 {CHAT or '(未设置)'} topic {TOPIC or '(主区)'}，TDLib thread_id {THREAD_ID}")
-    log(f"TDLib 数据: {DATA_DIR} | 分卷上限 {human(LIMIT)}")
+    log(f"TDLib 数据: {DATA_DIR} | 分卷上限 {human(LIMIT)} | 同目录并发 {PARALLEL}")
 
     if DRY:
         print("DRY RUN，不发送")
