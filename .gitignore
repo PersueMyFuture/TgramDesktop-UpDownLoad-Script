@@ -5,6 +5,8 @@ session/
 config.json
 upload_state.jsonl
 *.state.jsonl
+tdlib_data/
+code.txt
 
 # 分卷临时文件与下载产物
 parts/

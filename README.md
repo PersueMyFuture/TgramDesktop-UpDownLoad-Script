@@ -1,16 +1,24 @@
 # Telegram 批量上传 / 下载工具
 
 用 Telegram 当私有网盘：把本地目录按原结构批量上传到会话或论坛话题，之后按目录结构原样下载回来。
-两个独立脚本，均基于 Telethon（MTProto），不是 Bot API；仓库自带依赖，**开箱即用，无需 pip install**。
 
-## 两个工具
+仓库包含两个零依赖的 Telethon 工具，以及一个可选的 TDLib 上传引擎：
+
+- uploader/ — 功能完整的批量上传器，零 pip 依赖；
+- downloader/ — 批量下载器，零 pip 依赖；
+- tdlib_uploader/ — TDLib 上传引擎，需要 pip 安装 aiotdlib，适合论坛话题和想尝试 TDLib 的场景。
+
+都是 MTProto 客户端，不是 Bot API。
+
+## 三个工具
 
 | 目录 | 脚本 | 用途 |
 |---|---|---|
 | uploader/ | tg_upload.py | 递归上传目录，自动发目录树/清单、目录标记置顶、大文件分卷、多连接并行、断点续传、传完关机 |
 | downloader/ | tg_download.py | 按会话/话题下载，按上传时的 “📁 路径” 标记重建目录，过滤、并行、断点续传、导出目录树/清单、下完关机 |
+| tdlib_uploader/ | td_upload.py | TDLib 上传：论坛话题、递归目录、目录标记、断点续传、大文件分卷、传完关机；需要 pip 安装 aiotdlib |
 
-典型流程：先用 uploader 上传，目录结构和清单会留在会话里；需要恢复时用 downloader 指向同一会话或话题，目录会自动重建。
+典型流程：先用 uploader 上传，目录结构和清单会留在会话里；需要恢复时用 downloader 指向同一会话或话题，目录会自动重建。TDLib 版本与 uploader 共用同一套状态文件，可以在两者之间续传。
 
 ## 仓库结构
 
@@ -30,6 +38,12 @@
     │   ├── vendor/
     │   ├── THIRD-PARTY-LICENSES.md
     │   └── README.md               # 下载完整文档
+    ├── tdlib_uploader/
+    │   ├── td_upload.py            # TDLib 上传主程序
+    │   ├── requirements.txt        # aiotdlib
+    │   ├── run.sh / run.bat
+    │   ├── THIRD-PARTY-LICENSES.md
+    │   └── README.md               # TDLib 安装与用法
     └── README.md
 
 ## 快速开始
@@ -51,7 +65,15 @@
         ./run.sh --setup                 # 首次可用向导写入 config.json
         ./run.sh --chat me --dest ./downloads
 
-Windows 用 run.bat 代替 ./run.sh；也可以 python3 tg_upload.py / tg_download.py 直接运行。
+5. 可选：TDLib 上传器：
+
+        cd tdlib_uploader
+        python3 -m venv .venv
+        . .venv/bin/activate
+        python3 -m pip install -r requirements.txt
+        ./run.sh --src /data/photos --chat -1001234567890 --topic 12345
+
+Windows 用 run.bat 代替 ./run.sh；也可以 python3 tg_upload.py / tg_download.py / td_upload.py 直接运行。
 
 从 GitHub 的 ZIP 下载解压后，如果 run.sh 提示权限不够，用 bash run.sh 启动，或执行 chmod +x run.sh。
 
@@ -71,14 +93,25 @@ Windows 用 run.bat 代替 ./run.sh；也可以 python3 tg_upload.py / tg_downlo
     ./run.sh --chat me --dest ./saved --ids 100,200-300
     ./run.sh --chat me --dry-run --show-ids
 
+TDLib 上传：
+
+    cd tdlib_uploader
+    ./run.sh --src /data/photos --chat me --tree
+    ./run.sh --src /data/photos --chat -1001234567890 --topic 12345 --dry-run
+    ./run.sh --src /data/photos --chat -1001234567890 --topic 12345
+    ./run.sh --src /data/photos --chat me --yes --shutdown
+
+TDLib 版本的 --topic 仍然填话题根消息 id（t.me/c/.../123 的最后一段），脚本会在内部换算成 TDLib 的 message_thread_id。详细说明见 tdlib_uploader/README.md。
+
 完整参数、配置项、目录重建规则和常见问题见：
 
 - uploader/README.md
 - downloader/README.md
+- tdlib_uploader/README.md
 
 ## 代理
 
-Telegram 在部分网络无法直连，两个工具都支持：
+Telegram 在部分网络无法直连，三个工具都支持 MTProxy；uploader/downloader 还支持 SOCKS5：
 
 - MTProxy（Fake-TLS）：host:port:secret[:sni]，或直接粘 t.me/proxy 链接
 - SOCKS5：host:port[:user:pass]
@@ -87,6 +120,8 @@ Telegram 在部分网络无法直连，两个工具都支持：
 
     TG_PROXY='proxy.example.com:443:0123456789abcdef0123456789abcdef:www.microsoft.com' \
       ./run.sh --src /data/photos --chat me
+
+TDLib 版本也读 TG_PROXY，或使用 TG_PROXY_HOST / TG_PROXY_PORT / TG_PROXY_SECRET / TG_PROXY_SNI。Fake-TLS 的 secret 需要是 TDLib 能接受的完整形式；具体见 tdlib_uploader/README.md。
 
 代理地址与 secret 请自行获取，仓库不包含任何可用代理。
 
@@ -97,11 +132,11 @@ Telegram 在部分网络无法直连，两个工具都支持：
 - 不含 api_id / api_hash、手机号、验证码、2FA 密码或登录后的 session。
 - 不含真实会话 id、话题 id、代理地址、账号用户名。
 - 默认 SNI 使用通用值 www.microsoft.com，不指向任何私人线路。
-- session/、config.json、upload_state.jsonl、parts/、downloads/ 已在 .gitignore 中忽略。
+- session/、config.json、upload_state.jsonl、parts/、downloads/、tdlib_data/、code.txt 已在 .gitignore 中忽略。
 
 注意：
 
-- session 文件等同于账号登录态，**绝不要提交或分享**。
+- session 文件和 TDLib 数据库都等同于账号登录态，**绝不要提交或分享**。
 - 不要把 api_id / api_hash 硬编码进脚本；用环境变量或本地 config.json。
 - 只上传/下载你拥有版权或已获授权的内容，并遵守 Telegram 服务条款与当地法律。
 
@@ -111,7 +146,10 @@ Telegram 在部分网络无法直连，两个工具都支持：
 - Linux / macOS / Windows
 - 文件上限：普通账号单文件 2GB，Premium 4GB；超过上限自动分卷
 - 论坛话题：--topic 需要话题根消息 id（t.me/c/.../123 的最后一段通常就是）
+- TDLib 版本需要 pip install -r tdlib_uploader/requirements.txt；aiotdlib 自带预编译 libtdjson，Linux 可能需要 libc++ / libunwind 运行库
 
 ## 第三方组件
 
 vendor/ 内含 Telethon、pyaes、rsa、pyasn1、python-socks、TelethonFakeTLS 等，许可证见各目录 THIRD-PARTY-LICENSES.md。
+
+tdlib_uploader 使用 aiotdlib（MIT）和 TDLib（Boost Software License 1.0），见 tdlib_uploader/THIRD-PARTY-LICENSES.md。

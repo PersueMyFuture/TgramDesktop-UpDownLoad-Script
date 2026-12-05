@@ -1,0 +1,3 @@
+# TDLib uploader dependency
+# aiotdlib ships a prebuilt libtdjson (Linux x86_64 wheel), no compiler needed.
+aiotdlib==0.27.6

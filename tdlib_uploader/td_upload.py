@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""TDLib uploader for Telegram forum topics.
+
+Why TDLib: the high-level aiotdlib send_document hardcodes message_thread_id=0,
+so it cannot post to a forum topic. This script uses the raw sendMessage
+request and computes the TDLib thread id from the topic root message id:
+
+    TDLib message_thread_id = topic_root_message_id << 20
+
+Example: topic root 12345 -> 12345 * 1048576 = 12944670720.
+
+The tool keeps the same state format as uploader/tg_upload.py, so an upload
+started with Telethon can be resumed with this script (same state file).
+"""
+import argparse
+import asyncio
+import getpass
+import json
+import math
+import os
+import re
+import sys
+import time
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+try:
+    from aiotdlib import Client, ClientSettings, ClientProxySettings, ClientProxyType
+    from aiotdlib.api import InputMessageDocument, InputMessageText, MessageSendOptions
+    from aiotdlib.utils import make_input_file
+    TD_IMPORT_ERROR = None
+except Exception as _exc:  # dependency is optional until an upload is attempted
+    Client = None
+    ClientSettings = None
+    ClientProxySettings = None
+    ClientProxyType = None
+    InputMessageDocument = None
+    InputMessageText = None
+    MessageSendOptions = None
+    make_input_file = None
+    TD_IMPORT_ERROR = _exc
+
+def env_int(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+SRC = os.environ.get("TG_SRC", "")
+CHAT = os.environ.get("TG_CHAT", "")
+TOPIC = env_int("TG_TOPIC", 0)
+STATE = os.environ.get("TG_STATE", os.path.join(APP_DIR, "upload_state.jsonl"))
+PART_DIR = os.environ.get("TG_PART_DIR", os.path.join(APP_DIR, "parts"))
+LIMIT = env_int("TG_LIMIT", 1900 * 1024 * 1024)
+DATA_DIR = os.environ.get("TG_TDLIB_DATA", os.path.join(APP_DIR, "tdlib_data"))
+CODE_FILE = os.environ.get("TG_CODE_FILE", "")
+PASSWORD = os.environ.get("TG_2FA", "")
+PHONE = os.environ.get("TG_PHONE", "")
+API_ID = env_int("TG_API_ID", 0)
+API_HASH = os.environ.get("TG_API_HASH", "")
+RETRY = env_int("TG_RETRY", 5)
+RETRY_WAIT = env_int("TG_RETRY_WAIT", 10)
+SKIP_HIDDEN = os.environ.get("TG_SKIP_HIDDEN", "1") != "0"
+THREAD_ID = 0
+SHUTDOWN = False
+MAX_FILES = 0
+DRY = False
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+def human(n):
+    n = int(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return (f"{n:.1f}{unit}" if unit != "B" else f"{n}B")
+        n /= 1024
+
+def fmt_eta(sec):
+    sec = int(max(0, sec))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+def scan(src):
+    if os.path.isfile(src):
+        d = os.path.dirname(os.path.abspath(src))
+        name = os.path.basename(src)
+        return [("", d, [name])], 1, os.path.getsize(src)
+    groups = []
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(src):
+        if SKIP_HIDDEN:
+            dirnames[:] = [x for x in dirnames if not x.startswith(".")]
+        dirnames[:] = sorted(dirnames)
+        files = sorted(
+            f for f in filenames
+            if os.path.isfile(os.path.join(dirpath, f))
+            and not (SKIP_HIDDEN and f.startswith("."))
+        )
+        if not files:
+            continue
+        rel = os.path.relpath(dirpath, src)
+        if rel == ".":
+            rel = ""
+        groups.append((rel, dirpath, files))
+        total += len(files)
+    total_bytes = sum(
+        os.path.getsize(os.path.join(d, f))
+        for _, d, fs in groups for f in fs
+    )
+    return groups, total, total_bytes
+
+def load_state(path):
+    done = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                    done[d["key"]] = d
+                except Exception:
+                    pass
+    return done
+
+def save_state(f, **kw):
+    f.write(json.dumps(kw, ensure_ascii=False) + "\n")
+    f.flush()
+    try:
+        os.fsync(f.fileno())
+    except Exception:
+        pass
+
+def split_one(path, idx, size):
+    os.makedirs(PART_DIR, exist_ok=True)
+    base = os.path.basename(path)
+    safe = base.replace("/", "_")
+    tmp = os.path.join(PART_DIR, f"{idx:03d}_{safe}.part")
+    off = idx * LIMIT
+    left = min(LIMIT, size - off)
+    if left <= 0:
+        raise ValueError("bad part offset")
+    with open(path, "rb") as src, open(tmp, "wb") as dst:
+        src.seek(off)
+        while left:
+            buf = src.read(min(1024 * 1024, left))
+            if not buf:
+                break
+            dst.write(buf)
+            left -= len(buf)
+    if os.path.getsize(tmp) != min(LIMIT, size - off):
+        raise IOError("part size mismatch")
+    return tmp, f"{base}.part{idx + 1:03d}"
+
+def render_tree(src, groups, total_files, total_bytes):
+    lines = [
+        f"# 目录树: {os.path.basename(os.path.abspath(src))}",
+        "",
+        f"- 文件: {total_files}",
+        f"- 体积: {human(total_bytes)} ({total_bytes} 字节)",
+        "",
+    ]
+    for rel, _d, files in groups:
+        lines.append(f"## {rel or '.'}")
+        for f in files:
+            p = os.path.join(_d, f)
+            size = os.path.getsize(p)
+            extra = ""
+            if size > LIMIT:
+                extra = f"（将分卷 {math.ceil(size / LIMIT)} 份）"
+            lines.append(f"- {f} — {human(size)}{extra}")
+        lines.append("")
+    return "\n".join(lines)
+
+if Client is not None:
+    class TDClient(Client):
+        async def _auth_get_code(self, code_type="SMS"):
+            if CODE_FILE:
+                log(f"等待验证码文件: {CODE_FILE}")
+                for _ in range(600):
+                    if os.path.exists(CODE_FILE):
+                        code = open(CODE_FILE, encoding="utf-8").read().strip()
+                        if code:
+                            log("已读取验证码")
+                            return code
+                    await asyncio.sleep(1)
+                raise RuntimeError("等待验证码超时")
+            log(f"需要登录验证码 ({code_type})")
+            return await asyncio.to_thread(input, "验证码: ")
+
+        async def _auth_get_password(self):
+            if PASSWORD:
+                return PASSWORD
+            return await asyncio.to_thread(getpass.getpass, "2FA 密码: ")
+else:
+    TDClient = None
+
+def send_options():
+    return MessageSendOptions(paid_message_star_count=0, sending_id=0)
+
+async def send_text(c, chat_id, text):
+    content = InputMessageText(text=await c.parse_text(text), clear_draft=True)
+    return await c.api.send_message(
+        chat_id=chat_id,
+        message_thread_id=THREAD_ID,
+        reply_to=None,
+        options=send_options(),
+        reply_markup=None,
+        input_message_content=content,
+        request_timeout=600,
+    )
+
+async def send_doc(c, chat_id, path):
+    content = InputMessageDocument(
+        document=make_input_file(path),
+        caption=await c.parse_text(""),
+        disable_content_type_detection=True,
+    )
+    return await c.api.send_message(
+        chat_id=chat_id,
+        message_thread_id=THREAD_ID,
+        reply_to=None,
+        options=send_options(),
+        reply_markup=None,
+        input_message_content=content,
+        request_timeout=7200,
+    )
+
+async def retry_send(label, fn):
+    last = None
+    for attempt in range(RETRY):
+        try:
+            return await fn()
+        except Exception as e:
+            last = e
+            log(f"{label} 失败({type(e).__name__}: {str(e)[:160]})，{RETRY_WAIT}s 后重试 {attempt + 1}/{RETRY}")
+            if attempt == RETRY - 1:
+                raise
+            await asyncio.sleep(RETRY_WAIT * (attempt + 1))
+    raise last
+
+def parse_chat_spec(spec):
+    spec = (spec or "").strip()
+    if not spec:
+        raise SystemExit("缺少 --chat 或 TG_CHAT")
+    m = re.match(r"^(?:https?://)?t\.me/c/(\d+)(?:/.*)?$", spec)
+    if m:
+        return int("-100" + m.group(1))
+    if spec.lower() in ("me", "self", "saved"):
+        return "me"
+    m = re.match(r"^(?:https?://)?t\.me/([A-Za-z0-9_]{3,})(?:/.*)?$", spec)
+    if m:
+        return "@" + m.group(1)
+    if spec.startswith("@"):
+        return spec
+    try:
+        return int(spec)
+    except ValueError:
+        raise SystemExit(f"无法识别的会话: {spec}（支持数字 id、@username、t.me/...）")
+
+async def resolve_chat(c, spec):
+    parsed = parse_chat_spec(spec)
+    if parsed == "me":
+        me = await c.api.get_me()
+        chat = await c.get_chat(me.id, force_update=True)
+    elif isinstance(parsed, str) and parsed.startswith("@"):
+        chat = await c.api.search_public_chat(username=parsed[1:])
+    else:
+        chat = await c.get_chat(parsed, force_update=True)
+    log(f"目标会话: {chat.id} {getattr(chat, 'title', '')}")
+    return chat.id
+
+def build_proxy():
+    host = os.environ.get("TG_PROXY_HOST", "").strip()
+    port = env_int("TG_PROXY_PORT", 0)
+    secret = os.environ.get("TG_PROXY_SECRET", "").strip()
+    sni = os.environ.get("TG_PROXY_SNI", "").strip()
+    raw = os.environ.get("TG_PROXY", "").strip()
+    if raw and not host:
+        parts = raw.split(":")
+        if len(parts) >= 3:
+            host, port_s, secret = parts[0], parts[1], parts[2]
+            sni = parts[3] if len(parts) > 3 else sni
+            try:
+                port = int(port_s)
+            except ValueError:
+                raise SystemExit("TG_PROXY 端口无效")
+    if not host:
+        return None
+    if not port or not secret:
+        raise SystemExit("代理缺少端口或 secret")
+    if sni and not secret.startswith("ee"):
+        secret = "ee" + secret + sni.encode("utf-8").hex()
+    return ClientProxySettings(
+        host=host,
+        port=port,
+        type=ClientProxyType.MTPROTO,
+        secret=secret,
+    )
+
+async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
+    new_files = 0
+    new_bytes = 0
+    t0 = time.time()
+    processed = 0
+    remaining = 0
+    for rr, _dd, ffs in groups:
+        for ff in ffs:
+            rp = os.path.join(rr, ff) if rr else ff
+            if ("file:" + rp) not in done:
+                remaining += os.path.getsize(os.path.join(_dd, ff))
+    log(f"待扫描文件: {total_files} 个, {human(total_bytes)}；状态已有 {len(done)} 条记录")
+    for rel, d, files in groups:
+        dir_key = "dir:" + (rel or ".")
+        if dir_key not in done:
+            text = "📁 " + (rel or ".")
+            await retry_send(f"目录标记 {text}", lambda text=text: send_text(c, chat_id, text))
+            save_state(state_f, key=dir_key, kind="text", text=text, ts=time.time())
+            done[dir_key] = True
+            log(f"目录标记: {text}")
+        for f in files:
+            processed += 1
+            relpath = os.path.join(rel, f) if rel else f
+            fkey = "file:" + relpath
+            path = os.path.join(d, f)
+            size = os.path.getsize(path)
+            if fkey in done:
+                continue
+            log(f"[{processed}/{total_files}] {relpath} ({human(size)})")
+            if size > LIMIT:
+                total_parts = math.ceil(size / LIMIT)
+                missing = [
+                    i for i in range(total_parts)
+                    if f"part:{relpath}:{i + 1}" not in done
+                ]
+                if not missing:
+                    save_state(state_f, key=fkey, kind="file", path=relpath, size=size, parts=total_parts, ts=time.time())
+                    done[fkey] = True
+                    continue
+                for i in missing:
+                    pkey = f"part:{relpath}:{i + 1}"
+                    tmp, part_name = split_one(path, i, size)
+                    try:
+                        log(f"  分卷 {i + 1}/{total_parts}: {part_name} ({human(os.path.getsize(tmp))})")
+                        m = await retry_send(f"分卷 {part_name}", lambda tmp=tmp: send_doc(c, chat_id, tmp))
+                        save_state(
+                            state_f, key=pkey, kind="part", path=relpath,
+                            name=part_name, size=os.path.getsize(tmp),
+                            id=getattr(m, "id", None), ts=time.time(),
+                        )
+                        done[pkey] = True
+                    finally:
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+                save_state(state_f, key=fkey, kind="file", path=relpath, size=size, parts=total_parts, ts=time.time())
+                done[fkey] = True
+            else:
+                m = await retry_send(f"文件 {relpath}", lambda path=path: send_doc(c, chat_id, path))
+                save_state(state_f, key=fkey, kind="file", path=relpath, size=size, id=getattr(m, "id", None), ts=time.time())
+                done[fkey] = True
+            new_files += 1
+            new_bytes += size
+            remaining = max(0, remaining - size)
+            elapsed = max(0.001, time.time() - t0)
+            speed = new_bytes / elapsed
+            eta = remaining / speed if speed > 0 else 0
+            log(f"  ✔ 已传 {new_files} 个新文件 / 本轮 {human(new_bytes)} / {human(speed)}/s / 剩余 {human(remaining)} / ETA {fmt_eta(eta)}")
+            if MAX_FILES and new_files >= MAX_FILES:
+                log(f"达到 --max-files={MAX_FILES}，停止")
+                return new_files, False
+    return new_files, True
+
+async def main():
+    global SRC, CHAT, TOPIC, STATE, PART_DIR, LIMIT, DATA_DIR, CODE_FILE, PASSWORD, PHONE
+    global API_ID, API_HASH, RETRY, RETRY_WAIT, SKIP_HIDDEN, THREAD_ID, SHUTDOWN, MAX_FILES, DRY
+    ap = argparse.ArgumentParser(description="Telegram TDLib 批量上传器（支持论坛话题）")
+    ap.add_argument("--src", default=SRC, help="源目录或单个文件")
+    ap.add_argument("--chat", default=CHAT, help="目标会话：数字 id、@username、t.me/... 或 me")
+    ap.add_argument("--topic", type=int, default=TOPIC, help="论坛话题根消息 id；留空=主区")
+    ap.add_argument("--thread-id", type=int, default=0, help="直接指定 TDLib message_thread_id（高级）")
+    ap.add_argument("--state", default=STATE, help="断点续传状态文件")
+    ap.add_argument("--part-dir", default=PART_DIR, help="分卷临时目录")
+    ap.add_argument("--data-dir", default=DATA_DIR, help="TDLib 数据库目录")
+    ap.add_argument("--limit", type=int, default=LIMIT, help="单文件上限字节，默认 1.9GiB")
+    ap.add_argument("--phone", default=PHONE, help="首次登录手机号（含区号）")
+    ap.add_argument("--code-file", default=CODE_FILE, help="从文件读取登录验证码，适合无人值守")
+    ap.add_argument("--tree", action="store_true", help="只打印目录树，不登录")
+    ap.add_argument("--tree-file", default="", help="把目录树写入 .md 文件")
+    ap.add_argument("--dry-run", action="store_true", help="只扫描并打印，不登录")
+    ap.add_argument("--max-files", type=int, default=0, help="本次最多上传多少个新文件")
+    ap.add_argument("--yes", action="store_true", help="跳过确认")
+    ap.add_argument("--shutdown", action="store_true", help="全部完成后自动关机")
+    args = ap.parse_args()
+
+    SRC = args.src
+    CHAT = args.chat
+    TOPIC = args.topic
+    STATE = args.state
+    PART_DIR = args.part_dir
+    DATA_DIR = args.data_dir
+    LIMIT = args.limit
+    if LIMIT <= 0:
+        raise SystemExit("--limit 必须大于 0")
+    PHONE = args.phone
+    CODE_FILE = args.code_file
+    MAX_FILES = args.max_files
+    SHUTDOWN = args.shutdown
+    DRY = args.dry_run
+    THREAD_ID = args.thread_id if args.thread_id else (TOPIC << 20 if TOPIC else 0)
+
+    if not SRC:
+        raise SystemExit("缺少 --src 或 TG_SRC")
+    if not os.path.exists(SRC):
+        raise SystemExit(f"源路径不存在: {SRC}")
+
+    groups, total_files, total_bytes = scan(SRC)
+    tree_text = render_tree(SRC, groups, total_files, total_bytes)
+    if args.tree or args.tree_file:
+        if args.tree:
+            print(tree_text)
+        if args.tree_file:
+            out = args.tree_file
+            os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
+            with open(out, "w", encoding="utf-8") as fh:
+                fh.write(tree_text)
+            log(f"目录树已写入: {out}")
+        if not args.dry_run:
+            return
+
+    done = load_state(STATE)
+    pending = 0
+    pending_bytes = 0
+    for rel, d, files in groups:
+        for f in files:
+            rp = os.path.join(rel, f) if rel else f
+            if ("file:" + rp) not in done:
+                pending += 1
+                pending_bytes += os.path.getsize(os.path.join(d, f))
+    log(f"源: {SRC}")
+    log(f"目录 {len(groups)} 个，文件 {total_files} 个，{human(total_bytes)} ({total_bytes} 字节)")
+    log(f"状态记录 {len(done)} 条；待传 {pending} 个文件，{human(pending_bytes)}")
+    log(f"目标 {CHAT or '(未设置)'} topic {TOPIC or '(主区)'}，TDLib thread_id {THREAD_ID}")
+    log(f"TDLib 数据: {DATA_DIR} | 分卷上限 {human(LIMIT)}")
+
+    if DRY:
+        print("DRY RUN，不发送")
+        return
+
+    if TD_IMPORT_ERROR is not None:
+        raise SystemExit(
+            "缺少 aiotdlib/TDLib 依赖。请先执行: python3 -m pip install -r requirements.txt\n"
+            f"原始错误: {TD_IMPORT_ERROR}"
+        )
+
+    if not API_ID or not API_HASH:
+        raise SystemExit("缺少 API 凭据：请设置 TG_API_ID 和 TG_API_HASH（https://my.telegram.org）")
+    if not PHONE:
+        PHONE = await asyncio.to_thread(input, "手机号（含区号，如 +8613800138000）: ")
+        PHONE = PHONE.strip()
+    if not PHONE:
+        raise SystemExit("缺少手机号：请设置 TG_PHONE 或用 --phone")
+    if not CHAT:
+        raise SystemExit("缺少目标会话：请用 --chat 或 TG_CHAT")
+
+    if not args.yes:
+        print(tree_text[:4000])
+        ans = await asyncio.to_thread(input, "确认上传以上目录? 输入 yes 继续: ")
+        if ans.strip().lower() not in ("yes", "y"):
+            log("已取消")
+            return
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(PART_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(STATE)) or ".", exist_ok=True)
+
+    s = ClientSettings(
+        api_id=API_ID,
+        api_hash=API_HASH,
+        phone_number=PHONE,
+        password=PASSWORD,
+        files_directory=DATA_DIR,
+        tdlib_verbosity=0,
+        proxy_settings=build_proxy(),
+    )
+    c = TDClient(s)
+    log("启动 TDLib ...")
+    await c.start()
+    me = await c.api.get_me()
+    log(f"已登录，MY_ID={me.id}")
+    chat_id = await resolve_chat(c, CHAT)
+    state_f = open(STATE, "a", encoding="utf-8")
+    complete = False
+    try:
+        new, complete = await upload(c, chat_id, groups, total_files, total_bytes, done, state_f)
+        log(f"本轮完成，新上传 {new} 个文件")
+    finally:
+        state_f.close()
+        try:
+            await c.stop()
+        except BaseException as e:
+            log(f"TDLib stop: {type(e).__name__}: {str(e)[:80]}")
+    if SHUTDOWN and complete:
+        delay = env_int("TG_SHUTDOWN_DELAY", 30)
+        log(f"全部完成，{delay} 秒后自动关机")
+        await asyncio.sleep(delay)
+        cmd = os.environ.get("TG_SHUTDOWN_CMD", "systemctl poweroff")
+        rc = os.system(cmd)
+        if rc != 0:
+            os.system("dbus-send --system --print-reply --dest=org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager.PowerOff boolean:true")
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("已中断", file=sys.stderr)
