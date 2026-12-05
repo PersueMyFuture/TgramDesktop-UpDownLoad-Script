@@ -401,7 +401,7 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
             avg_speed = new_bytes / max(0.001, time.time() - t0)
             eta = remaining / recent_speed if recent_speed > 0 else 0
             file_speed_text = "秒传" if file_dt < 0.5 else f"{human(file_speed)}/s"
-            log(f"  ✔ 已传 {new_files} 个新文件 / 本文件 {human(size)} {file_dt:.1f}s {file_speed_text} / 近期 {human(recent_speed)}/s / 平均 {human(avg_speed)}/s / 剩余 {human(remaining)} / ETA {fmt_eta(eta)}")
+            log(f"  ✔ 已传 {new_files} 个新文件 | 单文件 {file_speed_text} ({human(size)} / {file_dt:.1f}s) | 本轮总平均 {human(avg_speed)}/s | 剩余 {human(remaining)} | ETA {fmt_eta(eta)}（按近期 {human(recent_speed)}/s）")
             if MAX_FILES and new_files >= MAX_FILES:
                 log(f"达到 --max-files={MAX_FILES}，停止")
                 return new_files, False
