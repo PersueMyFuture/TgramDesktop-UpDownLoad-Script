@@ -4,6 +4,7 @@ session/
 *.session-journal
 config.json
 upload_state.jsonl
+download_state.jsonl
 *.state.jsonl
 tdlib_data/
 code.txt
