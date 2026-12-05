@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+*.jsonl
+*.jsonl.lock
+tdlib_data/
+parts/
