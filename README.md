@@ -146,7 +146,7 @@ TDLib 版本也读 TG_PROXY，或使用 TG_PROXY_HOST / TG_PROXY_PORT / TG_PROXY
 - Linux / macOS / Windows
 - 文件上限：普通账号单文件 2GB，Premium 4GB；超过上限自动分卷
 - 论坛话题：--topic 需要话题根消息 id（t.me/c/.../123 的最后一段通常就是）
-- TDLib 版本需要 pip install -r tdlib_uploader/requirements.txt；aiotdlib 自带预编译 libtdjson，Linux 可能需要 libc++ / libunwind 运行库
+- TDLib 版本需要 pip install -r tdlib_uploader/requirements.txt；Linux x86_64 的 aiotdlib wheel 自带预编译 libtdjson，可能需要 libc++ / libunwind 运行库；其他平台通常需自行构建 TDLib
 
 ## 第三方组件
 

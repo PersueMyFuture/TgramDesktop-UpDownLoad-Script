@@ -11,7 +11,7 @@
 ## 环境
 
 - Python 3.9+
-- Linux / macOS / Windows；Linux x86_64 有 aiotdlib 预编译 wheel
+- Linux x86_64：aiotdlib 提供预编译 wheel；macOS / Windows / ARM 通常需要自行构建 TDLib
 - 需要联网安装 aiotdlib；仓库不自带 TDLib 二进制
 
 安装：
@@ -102,6 +102,7 @@
 | TG_CODE_FILE | --code-file | 从文件轮询验证码，适合无人值守 | 空 |
 | TG_CHAT | --chat | 数字 id、@username、t.me/... 或 me | 无 |
 | TG_TOPIC | --topic | 论坛话题根消息 id；留空=主区 | 0 |
+| — | --thread-id | 直接指定 TDLib message_thread_id（高级） | 空 |
 | TG_SRC | --src | 源目录或单个文件 | 无 |
 | TG_STATE | --state | 断点续传状态文件 | 本目录/upload_state.jsonl |
 | TG_PART_DIR | --part-dir | 分卷临时目录 | 本目录/parts |
