@@ -6,7 +6,7 @@
 - 想尝试 TDLib 的文件上传调度；
 - 在 TDLib 数据库里单独保存登录态，不依赖 Telethon session。
 
-它不是 uploader 的替代品：uploader 仍然零依赖、功能更全（目录树/清单自动上传、置顶、多连接并行）。TDLib 版本只保留上传主链路：递归扫描、目录标记、断点续传、大文件分卷、传完关机。
+它不是 uploader 的替代品：uploader 仍然零依赖、功能更全（目录树/清单自动上传、多连接并行）。TDLib 版本保留上传主链路：递归扫描、目录标记、目录标记自动置顶、断点续传、大文件分卷、传完关机。
 
 ## 环境
 
@@ -111,6 +111,7 @@
 | TG_RETRY | — | 单次发送失败重试次数 | 5 |
 | TG_RETRY_WAIT | — | 重试基础等待秒数 | 10 |
 | TG_SKIP_HIDDEN | — | 1=跳过 . 开头的文件/目录 | 1 |
+| TG_PIN_MARKERS | --no-pin 取反 | 1=目录标记自动置顶，不取消旧置顶 | 1 |
 | TG_SHUTDOWN | --shutdown | 1=全部完成后关机 | 0 |
 | TG_SHUTDOWN_DELAY | — | 关机倒计时秒数 | 30 |
 | TG_SHUTDOWN_CMD | — | 关机命令 | systemctl poweroff |
@@ -126,12 +127,12 @@
 
 ## 上传行为
 
-1. 扫描并按路径排序；跳过隐藏文件；每个目录先发一条 “📁 相对/路径” 文本标记。
+1. 扫描并按路径排序；跳过隐藏文件；每个目录先发一条 “📁 相对/路径” 文本标记，并默认置顶该标记。
 2. 普通文件按原名、原字节发送；不转码、不压缩。
 3. 超过 TG_LIMIT 的文件流式切为 原名.part001、part002……，逐卷发送，临时卷发完即删。
 4. 每条成功记录追加到状态文件（file:相对路径、part:相对路径:序号、dir:目录），重跑自动跳过。
 5. --shutdown 时，只有全部文件完成才倒计时关机；--max-files 提前结束时不会关机。
-6. 不自动发目录树/清单，也不置顶；需要这些行为请用 uploader/tg_upload.py。
+6. 不自动发目录树/清单；目录标记默认置顶，可用 --no-pin 关闭。需要目录树/清单请用 uploader/tg_upload.py。
 
 ## 与 uploader/tg_upload.py 的关系
 
@@ -145,6 +146,7 @@
 - **缺少 aiotdlib**：先执行 python3 -m pip install -r requirements.txt；只用 --tree/--dry-run 时不需要安装。
 - **Invalid message thread identifier**：--topic 填的是话题根消息 id，不是 TDLib 的 thread id；脚本会自动换算，若手工用 --thread-id 请填 TDLib 的值。
 - **消息跑到主聊天**：检查是否用了 --thread-id 覆盖成错误值，或 topic 是否属于目标会话。
+- **置顶失败**：普通私聊、权限不足或接口限流时会失败，不影响文件上传；日志会写“置顶失败”。
 - **database is locked / database disk image is malformed**：两个 TDLib 进程共用了同一 data 目录，或进程被强杀。停掉所有 TDLib 进程后重试；损坏时换一个 --data-dir 重新登录。
 - **登录验证码收不到**：确认 TG_PHONE；验证码通常发到已登录的 Telegram 客户端，不会发短信。
 - **上传很慢**：TDLib 仍然受账号和线路限速，非 Premium 账号通常只有几百 KB/s 到 1 MB/s，换 TDLib 不会突破账号侧上限。

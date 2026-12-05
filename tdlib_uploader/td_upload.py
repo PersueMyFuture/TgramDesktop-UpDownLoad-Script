@@ -69,6 +69,7 @@ THREAD_ID = 0
 SHUTDOWN = False
 MAX_FILES = 0
 DRY = False
+PIN = os.environ.get("TG_PIN_MARKERS", "1") != "0"
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -235,6 +236,18 @@ async def send_doc(c, chat_id, path):
         request_timeout=7200,
     )
 
+async def pin_marker(c, chat_id, message, label):
+    if not PIN:
+        return
+    try:
+        await c.api.pin_chat_message(
+            chat_id=chat_id, message_id=message.id,
+            disable_notification=True, only_for_self=False,
+        )
+        log(f"已置顶目录标记: {label}")
+    except Exception as e:
+        log(f"置顶失败({type(e).__name__}: {str(e)[:120]})，继续上传")
+
 async def retry_send(label, fn):
     last = None
     for attempt in range(RETRY):
@@ -323,10 +336,11 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
         dir_key = "dir:" + (rel or ".")
         if dir_key not in done:
             text = "📁 " + (rel or ".")
-            await retry_send(f"目录标记 {text}", lambda text=text: send_text(c, chat_id, text))
-            save_state(state_f, key=dir_key, kind="text", text=text, ts=time.time())
+            m = await retry_send(f"目录标记 {text}", lambda text=text: send_text(c, chat_id, text))
+            save_state(state_f, key=dir_key, kind="text", text=text, id=getattr(m, "id", None), ts=time.time())
             done[dir_key] = True
             log(f"目录标记: {text}")
+            await pin_marker(c, chat_id, m, text)
         for f in files:
             processed += 1
             relpath = os.path.join(rel, f) if rel else f
@@ -383,7 +397,7 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
 
 async def main():
     global SRC, CHAT, TOPIC, STATE, PART_DIR, LIMIT, DATA_DIR, CODE_FILE, PASSWORD, PHONE
-    global API_ID, API_HASH, RETRY, RETRY_WAIT, SKIP_HIDDEN, THREAD_ID, SHUTDOWN, MAX_FILES, DRY
+    global API_ID, API_HASH, RETRY, RETRY_WAIT, SKIP_HIDDEN, THREAD_ID, SHUTDOWN, MAX_FILES, DRY, PIN
     ap = argparse.ArgumentParser(description="Telegram TDLib 批量上传器（支持论坛话题）")
     ap.add_argument("--src", default=SRC, help="源目录或单个文件")
     ap.add_argument("--chat", default=CHAT, help="目标会话：数字 id、@username、t.me/... 或 me")
@@ -401,6 +415,7 @@ async def main():
     ap.add_argument("--max-files", type=int, default=0, help="本次最多上传多少个新文件")
     ap.add_argument("--yes", action="store_true", help="跳过确认")
     ap.add_argument("--shutdown", action="store_true", help="全部完成后自动关机")
+    ap.add_argument("--no-pin", action="store_true", help="不置顶目录标记")
     args = ap.parse_args()
 
     SRC = args.src
@@ -417,6 +432,7 @@ async def main():
     MAX_FILES = args.max_files
     SHUTDOWN = args.shutdown
     DRY = args.dry_run
+    PIN = (not args.no_pin) and os.environ.get("TG_PIN_MARKERS", "1") != "0"
     THREAD_ID = args.thread_id if args.thread_id else (TOPIC << 20 if TOPIC else 0)
 
     if not SRC:

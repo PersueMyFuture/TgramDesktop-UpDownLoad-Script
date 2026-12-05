@@ -16,7 +16,7 @@
 |---|---|---|
 | uploader/ | tg_upload.py | 递归上传目录，自动发目录树/清单、目录标记置顶、大文件分卷、多连接并行、断点续传、传完关机 |
 | downloader/ | tg_download.py | 按会话/话题下载，按上传时的 “📁 路径” 标记重建目录，过滤、并行、断点续传、导出目录树/清单、下完关机 |
-| tdlib_uploader/ | td_upload.py | TDLib 上传：论坛话题、递归目录、目录标记、断点续传、大文件分卷、传完关机；需要 pip 安装 aiotdlib |
+| tdlib_uploader/ | td_upload.py | TDLib 上传：论坛话题、递归目录、目录标记自动置顶、断点续传、大文件分卷、传完关机；需要 pip 安装 aiotdlib |
 
 典型流程：先用 uploader 上传，目录结构和清单会留在会话里；需要恢复时用 downloader 指向同一会话或话题，目录会自动重建。TDLib 版本与 uploader 共用同一套状态文件，可以在两者之间续传。
 
