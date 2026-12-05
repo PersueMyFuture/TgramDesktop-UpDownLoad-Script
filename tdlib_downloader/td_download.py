@@ -10,6 +10,10 @@ TDLib stores downloaded files inside its own database directory first, then
 this tool moves the completed file to --dest.  Keep the TDLib data directory
 exclusive to one process; do not share it with the TDLib uploader while that
 uploader is running.
+
+Use --parallel N to download several files at once (default 1, maximum 16).
+TDLib still queues the actual transfers, so parallel files improve throughput
+only up to the account/line limit.
 """
 import argparse
 import asyncio
@@ -85,9 +89,12 @@ RETRY = env_int("TG_RETRY", 5)
 RETRY_WAIT = env_int("TG_RETRY_WAIT", 5)
 CONNECT_RETRIES = env_int("TG_CONNECT_RETRIES", 6)
 CONNECT_WAIT = env_int("TG_CONNECT_WAIT", 10)
+PARALLEL = env_int("TG_PARALLEL", 1)
 DIR_MARKER = "📁"
 LOCAL_TZ = datetime.now().astimezone().tzinfo or timezone.utc
 ACTIVE_PROG = None
+TARGET_LOCK = asyncio.Lock()
+RESERVED_TARGETS = set()
 
 
 def log(msg):
@@ -340,7 +347,7 @@ class Progress:
             sys.stdout.write("\r\033[K")
             sys.stdout.flush()
 
-    def begin_file(self, name, idx, total, size):
+    def begin_file(self, name, idx, total, size, key=None):
         self.clear()
         self.cur_name = name
         self.cur_size = max(0, size or 0)
@@ -391,7 +398,7 @@ class Progress:
             print(f"    {human(self.cur_cur)}/{human(self.cur_size)} "
                   f"{human(sp)}/s", flush=True)
 
-    def file_done(self, size, dt, extra=""):
+    def file_done(self, size, dt, extra="", key=None, name=""):
         self.clear()
         self.files_done += 1
         self.bytes_done += max(0, size or 0)
@@ -400,11 +407,131 @@ class Progress:
               flush=True)
         self.cur_name = ""
 
-    def skipped(self, rel, size):
+    def skipped(self, rel, size, key=None):
         self.clear()
         self.files_done += 1
         self.bytes_done += max(0, size or 0)
         print(f"  ↷ 已存在，跳过: {rel} ({human(size)})", flush=True)
+
+    def fail(self, key, rel, err):
+        self.clear()
+        print(f"  ✘ {rel}: {str(err).splitlines()[0][:160]}", flush=True)
+
+    def close(self):
+        self.clear()
+
+
+class FileProgress:
+    """Route one worker's progress updates into ParallelProgress."""
+
+    def __init__(self, parent, key, name):
+        self.parent = parent
+        self.key = key
+        self.name = name
+
+    def update(self, cur, total):
+        self.parent.update(self.key, cur, total)
+
+    def clear(self):
+        pass
+
+
+class ParallelProgress:
+    """Aggregate bar for N concurrent files, with independent start/done lines."""
+
+    def __init__(self, total_files, total_bytes, workers):
+        self.total_files = max(1, total_files)
+        self.total_bytes = max(1, total_bytes)
+        self.workers = max(1, workers)
+        self.files_done = 0
+        self.bytes_done = 0
+        self.active = {}
+        self.samples = []
+        self.t0 = time.time()
+        self.last_draw = 0.0
+        self.last_non_tty = 0.0
+        self.tty = sys.stdout.isatty()
+        global ACTIVE_PROG
+        ACTIVE_PROG = self
+
+    def clear(self):
+        if self.tty:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+
+    def begin_file(self, name, idx, total, size, key=None):
+        self.clear()
+        key = key or name
+        self.active[key] = {"name": name, "cur": 0, "total": max(0, size or 0)}
+        print(f"[{idx}/{total}] {name} ({human(size)})", flush=True)
+        if self.tty:
+            self._draw(force=True)
+
+    def update(self, key, cur, total):
+        item = self.active.get(key)
+        if item is not None:
+            item["cur"] = max(0, cur or 0)
+            if total:
+                item["total"] = max(item["total"], total)
+        self._draw()
+
+    def _draw(self, force=False):
+        now = time.time()
+        if not force:
+            if self.tty and now - self.last_draw < 0.4:
+                return
+            if not self.tty and now - self.last_non_tty < 5:
+                return
+        if self.tty:
+            self.last_draw = now
+        else:
+            self.last_non_tty = now
+        active_bytes = sum(int(v.get("cur") or 0) for v in self.active.values())
+        done = min(self.bytes_done + active_bytes, self.total_bytes)
+        self.samples.append((now, done))
+        while self.samples and now - self.samples[0][0] > 8:
+            self.samples.pop(0)
+        sp = 0.0
+        if len(self.samples) >= 2:
+            t0, b0 = self.samples[0]
+            t1, b1 = self.samples[-1]
+            if t1 - t0 > 0.05:
+                sp = max(0.0, (b1 - b0) / (t1 - t0))
+        left = max(self.total_bytes - done, 0)
+        eta = left / sp if sp > 0 else 0
+        pct = done / self.total_bytes * 100
+        line = (f"  并行 {len(self.active)}/{self.workers} | {pct:5.1f}% | "
+                f"{human(done)}/{human(self.total_bytes)} | {human(sp)}/s | ETA {fmt_eta(eta)}")
+        if self.tty:
+            sys.stdout.write("\r" + line + "\033[K")
+            sys.stdout.flush()
+        else:
+            print(line, flush=True)
+
+    def file_done(self, size, dt, extra="", key=None, name=""):
+        self.clear()
+        self.files_done += 1
+        self.bytes_done += max(0, size or 0)
+        self.active.pop(key, None)
+        sp = (size / dt) if dt and dt > 0 else 0
+        print(f"  ✔ {human(size)} / {dt:.1f}s = {human(sp)}/s{(' | ' + extra) if extra else ''}",
+              flush=True)
+        if self.tty:
+            self._draw(force=True)
+
+    def skipped(self, rel, size, key=None):
+        self.clear()
+        self.files_done += 1
+        self.bytes_done += max(0, size or 0)
+        self.active.pop(key, None)
+        print(f"  ↷ 已存在，跳过: {rel} ({human(size)})", flush=True)
+
+    def fail(self, key, rel, err):
+        self.clear()
+        self.active.pop(key, None)
+        print(f"  ✘ {rel}: {str(err).splitlines()[0][:160]}", flush=True)
+        if self.tty:
+            self._draw(force=True)
 
     def close(self):
         self.clear()
@@ -638,17 +765,17 @@ def save_state(f, **kw):
 
 
 def unique_path(path, size, msg_id):
-    if not os.path.exists(path):
+    if not os.path.exists(path) and os.path.abspath(path) not in RESERVED_TARGETS:
         return path
     try:
-        if size is not None and os.path.getsize(path) == size:
+        if size is not None and os.path.exists(path) and os.path.getsize(path) == size:
             return None
     except OSError:
         pass
     stem, ext = os.path.splitext(path)
     cand = f"{stem} ({msg_id}){ext}"
     n = 2
-    while os.path.exists(cand):
+    while os.path.exists(cand) or os.path.abspath(cand) in RESERVED_TARGETS:
         cand = f"{stem} ({msg_id}-{n}){ext}"
         n += 1
     return cand
@@ -719,67 +846,120 @@ async def download_one(c, f, dest_path, expected_size, prog):
         await asyncio.sleep(0.5)
 
 
-async def download_all(c, plan, dest, prog, done, state_f):
+async def process_item(c, idx, item, total, dest, prog, state_f, parallel=False):
+    rel, msg, kind, size, f, text = item
+    path = os.path.join(dest, rel)
+    skey = "file:" + rel
+    if kind == "text":
+        if os.path.exists(path):
+            prog.skipped(rel, size, key=skey)
+            return "skipped", None
+        prog.begin_file(rel, idx, total, size, key=skey)
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            got = os.path.getsize(path)
+            prog.file_done(got, 0.1, key=skey, name=rel)
+            save_state(state_f, key=skey, path=rel, size=got,
+                       id=server_msg_id(msg.id) if TOPIC else msg.id, ts=time.time())
+            return "downloaded", None
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            if parallel:
+                prog.fail(skey, rel, err)
+            else:
+                prog.close()
+                log(f"✘ {rel}: {err[:160]}")
+            return "failed", (rel, err)
+    if f is None:
+        log(f"↷ 跳过无文件内容: {rel}")
+        return "ignored", None
+    if os.path.exists(path):
+        try:
+            if os.path.getsize(path) == size:
+                prog.skipped(rel, size, key=skey)
+                save_state(state_f, key=skey, path=rel, size=size,
+                           id=server_msg_id(msg.id) if TOPIC else msg.id,
+                           ts=time.time(), skipped=True)
+                return "skipped", None
+        except OSError:
+            pass
+    target = None
+    async with TARGET_LOCK:
+        target = unique_path(path, size, msg.id)
+        if target is not None:
+            RESERVED_TARGETS.add(os.path.abspath(target))
+    if target is None:
+        prog.skipped(rel, size, key=skey)
+        return "skipped", None
+    shown = os.path.relpath(target, dest)
+    prog.begin_file(shown, idx, total, size, key=skey)
+    try:
+        fp = FileProgress(prog, skey, shown) if parallel else prog
+        got, dt = await download_one(c, f, target, size, fp)
+        prog.file_done(got, dt, key=skey, name=shown)
+        save_state(state_f, key=skey, path=rel, size=got,
+                   id=server_msg_id(msg.id) if TOPIC else msg.id,
+                   dest=shown, ts=time.time())
+        return "downloaded", None
+    except Exception as e:
+        RESERVED_TARGETS.discard(os.path.abspath(target))
+        err = f"{type(e).__name__}: {e}"
+        if parallel:
+            prog.fail(skey, rel, err)
+        else:
+            prog.close()
+            log(f"✘ {rel}: {err[:160]}")
+        return "failed", (rel, err)
+
+
+async def download_all(c, plan, dest, prog, done, state_f, parallel=1):
     downloaded = 0
     skipped = 0
     failed = []
     total = len(plan)
-    for idx, (rel, msg, kind, size, f, text) in enumerate(plan, 1):
-        path = os.path.join(dest, rel)
-        skey = "file:" + rel
-        if kind == "text":
-            if os.path.exists(path):
-                skipped += 1
-                prog.skipped(rel, size)
-                continue
-            prog.begin_file(rel, idx, total, size)
-            try:
-                os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write(text)
-                got = os.path.getsize(path)
-                prog.file_done(got, 0.1)
-                downloaded += 1
-                save_state(state_f, key=skey, path=rel, size=got, id=server_msg_id(msg.id) if TOPIC else msg.id, ts=time.time())
-                done[skey] = True
-            except Exception as e:
-                failed.append((rel, f"{type(e).__name__}: {e}"))
-                log(f"✘ {rel}: {type(e).__name__}: {str(e)[:120]}")
-                prog.close()
-            continue
-        if f is None:
-            log(f"↷ 跳过无文件内容: {rel}")
-            continue
-        if os.path.exists(path):
-            try:
-                if os.path.getsize(path) == size:
-                    skipped += 1
-                    prog.skipped(rel, size)
-                    save_state(state_f, key=skey, path=rel, size=size,
-                               id=server_msg_id(msg.id) if TOPIC else msg.id,
-                               ts=time.time(), skipped=True)
-                    done[skey] = True
-                    continue
-            except OSError:
-                pass
-        target = unique_path(path, size, msg.id)
-        if target is None:
-            skipped += 1
-            prog.skipped(rel, size)
-            continue
-        prog.begin_file(os.path.relpath(target, dest), idx, total, size)
+
+    async def run_one(idx, item):
+        nonlocal downloaded, skipped
+        rel = item[0]
         try:
-            got, dt = await download_one(c, f, target, size, prog)
-            prog.file_done(got, dt)
-            downloaded += 1
-            save_state(state_f, key=skey, path=rel, size=got,
-                       id=server_msg_id(msg.id) if TOPIC else msg.id,
-                       dest=os.path.relpath(target, dest), ts=time.time())
-            done[skey] = True
+            status, err = await process_item(c, idx, item, total, dest, prog, state_f,
+                                             parallel=parallel > 1)
         except Exception as e:
-            failed.append((rel, f"{type(e).__name__}: {e}"))
-            log(f"✘ {rel}: {type(e).__name__}: {str(e)[:160]}")
-            prog.close()
+            err = f"{type(e).__name__}: {e}"
+            if parallel > 1:
+                prog.fail("file:" + rel, rel, err)
+            else:
+                prog.close()
+                log(f"✘ {rel}: {err[:160]}")
+            status = "failed"
+        if status == "downloaded":
+            downloaded += 1
+        elif status == "skipped":
+            skipped += 1
+        elif status == "failed":
+            failed.append((rel, err or "unknown error"))
+
+    if parallel > 1:
+        workers = min(parallel, total)
+        log(f"并发下载: {workers} 个文件")
+        queue = asyncio.Queue()
+        for idx, item in enumerate(plan, 1):
+            queue.put_nowait((idx, item))
+
+        async def worker():
+            while True:
+                try:
+                    idx, item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                await run_one(idx, item)
+
+        await asyncio.gather(*(worker() for _ in range(workers)))
+    else:
+        for idx, item in enumerate(plan, 1):
+            await run_one(idx, item)
     return downloaded, skipped, failed
 
 
@@ -811,7 +991,7 @@ async def amain():
     global CHAT, TOPIC, DEST, DATA_DIR, STATE, API_ID, API_HASH, PHONE, PASSWORD, CODE_FILE
     global EXT_FILTER, MIN_SIZE, MAX_SIZE, SINCE, UNTIL, MIN_ID, MAX_ID, IDS, LIMIT
     global FLAT, SAVE_TEXT, TREE_EXPORT, MANIFEST_EXPORT, TREE_FILE, SHOW_IDS
-    global SHUTDOWN, SHUTDOWN_DELAY, SHUTDOWN_CMD, RETRY, RETRY_WAIT, CONNECT_RETRIES, CONNECT_WAIT
+    global SHUTDOWN, SHUTDOWN_DELAY, SHUTDOWN_CMD, RETRY, RETRY_WAIT, CONNECT_RETRIES, CONNECT_WAIT, PARALLEL
 
     ap = argparse.ArgumentParser(description="Telegram TDLib 批量下载器（支持论坛话题）")
     ap.add_argument("--chat", default=CHAT, help="会话：数字 id、@username、t.me/... 或 me")
@@ -839,6 +1019,7 @@ async def amain():
     ap.add_argument("--no-tree", action="store_true", help="不写目录树")
     ap.add_argument("--no-manifest", action="store_true", help="不写 CSV 清单")
     ap.add_argument("--shutdown", action="store_true", help="全部成功后自动关机")
+    ap.add_argument("--parallel", type=int, default=PARALLEL, help="同时下载多个文件（默认 1，最大 16）")
     ap.add_argument("--yes", action="store_true", help="跳过确认")
     args = ap.parse_args()
 
@@ -868,6 +1049,7 @@ async def amain():
     MANIFEST_EXPORT = MANIFEST_EXPORT and not args.no_manifest
     TREE_FILE = args.tree_file or TREE_FILE
     SHUTDOWN = SHUTDOWN or args.shutdown
+    PARALLEL = max(1, min(int(args.parallel or PARALLEL), 16))
 
     parsed_chat, link_topic = parse_chat_spec(CHAT)
     if link_topic and not TOPIC:
@@ -941,10 +1123,11 @@ async def amain():
 
     done = load_state(STATE)
     state_f = open(STATE, "a", encoding="utf-8")
-    prog = Progress(len(plan), total)
+    prog = ParallelProgress(len(plan), total, PARALLEL) if PARALLEL > 1 else Progress(len(plan), total)
     t0 = time.time()
     try:
-        downloaded, skipped, failed = await download_all(c, plan, DEST, prog, done, state_f)
+        downloaded, skipped, failed = await download_all(c, plan, DEST, prog, done, state_f,
+                                                         parallel=PARALLEL)
     finally:
         prog.close()
         state_f.close()

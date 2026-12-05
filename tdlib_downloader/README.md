@@ -3,11 +3,12 @@
 可选的 TDLib 下载引擎，和 downloader/tg_download.py 使用同一套“📁 路径”目录标记与状态文件思路，适合：
 
 - 按论坛话题下载，TDLib 的 message_thread_id 由脚本自动换算；
+- 可用 --parallel N 同时下载多个文件（默认 1，最大 16）；
 - 想用 TDLib 自己的下载调度，而不是 Telethon 的分块下载；
 - 需要按原目录结构恢复，并保留 Telegram 文档的原文件名；
 - 下载前先导出目录树/CSV 清单，全部成功后再自动关机。
 
-它不是 downloader 的替代品：downloader 零 pip 依赖、支持多连接并行和 SOCKS5，功能更完整。TDLib 版本保留下载主链路：递归枚举、目录重建、原名原字节、断点续传、目录树/清单、失败不关机。
+它不是 downloader 的替代品：downloader 零 pip 依赖、支持单文件多连接和 SOCKS5，功能更完整。TDLib 版本保留下载主链路：递归枚举、目录重建、原名原字节、断点续传、目录树/清单、失败不关机，并支持用 --parallel 同时下载多个文件。
 
 ## 环境
 
@@ -92,6 +93,9 @@ TDLib 返回的 Message.id 也是左移 20 位后的值。为了让 --ids / --mi
     # 忽略目录标记，全部平铺
     ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --flat
 
+    # 同时下载 4 个文件（默认 1，最大 16）
+    ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --parallel 4
+
     # 自动化：不再确认，全部成功后关机
     ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads       --yes --shutdown
 
@@ -123,6 +127,7 @@ TDLib 返回的 Message.id 也是左移 20 位后的值。为了让 --ids / --mi
 | TG_MAX_ID | --max-id | 最大服务器消息 id（含） | 0 |
 | TG_IDS | --ids | 精确 id/区间，如 100-200,305 | 空 |
 | TG_LIMIT | --limit | 本次最多下载多少个文件 | 0=不限 |
+| TG_PARALLEL | --parallel | 同时下载的文件数（1-16） | 1 |
 | TG_FLAT | --flat | 1=忽略目录标记，全部平铺 | 0 |
 | TG_SAVE_TEXT | --save-text | 1=同时保存非标记文本消息 | 0 |
 | TG_TREE | --no-tree 取反 | 1=默认写 目录树.md | 1 |
@@ -155,6 +160,7 @@ TDLib 返回的 Message.id 也是左移 20 位后的值。为了让 --ids / --mi
 6. 上传器切出的 原名.part001、part002 会作为独立文件下载，不会自动合并；需要时用 cat 按顺序合并。
 7. --shutdown 时，只有全部文件成功才倒计时关机；有失败项会打印失败清单并跳过关机，退出码为 2。
 8. 下载时 TDLib 会先把文件写到自己的 files 目录，再移动到 dest；因此 TDLib 数据目录和 dest 所在磁盘都需要空间，至少预留单个最大文件的体积。
+9. --parallel N 会同时启动 N 个文件任务（N 最大 16，默认 1 保持串行）；底部显示聚合进度，每个文件的开始/完成仍单独打印。TDLib 内部会排队调度，实际速度仍受账号和线路限制。
 
 ## 与其他工具的关系
 

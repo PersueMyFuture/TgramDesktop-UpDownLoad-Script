@@ -18,7 +18,7 @@
 | uploader/ | tg_upload.py | 递归上传目录，自动发目录树/清单、目录标记置顶、大文件分卷、多连接并行、断点续传、传完关机 |
 | downloader/ | tg_download.py | 按会话/话题下载，按上传时的 “📁 路径” 标记重建目录，过滤、并行、断点续传、导出目录树/清单、下完关机 |
 | tdlib_uploader/ | td_upload.py | TDLib 上传：论坛话题、递归目录、目录标记自动置顶、断点续传、大文件分卷、传完关机；需要 pip 安装 aiotdlib |
-| tdlib_downloader/ | td_download.py | TDLib 下载：话题/会话、按 📁 标记重建目录、原名原字节、断点续传、导出目录树/清单、下完关机；需要 pip 安装 aiotdlib |
+| tdlib_downloader/ | td_download.py | TDLib 下载：话题/会话、按 📁 标记重建目录、原名原字节、断点续传、多文件并行、导出目录树/清单、下完关机；需要 pip 安装 aiotdlib |
 
 典型流程：先用 uploader 上传，目录结构和清单会留在会话里；需要恢复时用 downloader 指向同一会话或话题，目录会自动重建。TDLib 上传器与 uploader 共用同一套状态文件，可以在两者之间续传；TDLib 下载器用 file:相对路径 状态键记录完成项；Telethon downloader 不读状态文件，按目标文件是否存在跳过，两者不要混用同一个状态文件。
 
@@ -88,6 +88,7 @@
         . .venv/bin/activate
         python3 -m pip install -r requirements.txt
         ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --dry-run
+        ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --parallel 4
 
 Windows 用 run.bat 代替 ./run.sh；也可以 python3 tg_upload.py / tg_download.py / td_upload.py 直接运行。
 
@@ -123,6 +124,7 @@ TDLib 下载：
     ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --tree
     ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --dry-run
     ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --ids 100,200-300
+    ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --parallel 4
     ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --yes --shutdown
 
 TDLib 两个版本的 --topic 都填话题根消息 id（t.me/c/.../123 的最后一段），脚本会在内部换算成 TDLib 的 message_thread_id。下载器的 --ids / --min-id / --max-id 用的是服务器消息 id，脚本内部再左移 20 位。详细说明见 tdlib_uploader/README.md 与 tdlib_downloader/README.md。
@@ -136,7 +138,7 @@ TDLib 两个版本的 --topic 都填话题根消息 id（t.me/c/.../123 的最�
 
 ## 代理
 
-Telegram 在部分网络无法直连，三个工具都支持 MTProxy；uploader/downloader 还支持 SOCKS5：
+Telegram 在部分网络无法直连，四个工具都支持 MTProxy；uploader/downloader 还支持 SOCKS5：
 
 - MTProxy（Fake-TLS）：host:port:secret[:sni]，或直接粘 t.me/proxy 链接
 - SOCKS5：host:port[:user:pass]
