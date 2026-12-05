@@ -20,7 +20,7 @@
 | tdlib_uploader/ | td_upload.py | TDLib 上传：论坛话题、递归目录、目录标记自动置顶、断点续传、大文件分卷、传完关机；需要 pip 安装 aiotdlib |
 | tdlib_downloader/ | td_download.py | TDLib 下载：话题/会话、按 📁 标记重建目录、原名原字节、断点续传、导出目录树/清单、下完关机；需要 pip 安装 aiotdlib |
 
-典型流程：先用 uploader 上传，目录结构和清单会留在会话里；需要恢复时用 downloader 指向同一会话或话题，目录会自动重建。TDLib 上传器与 uploader 共用同一套状态文件，可以在两者之间续传；TDLib 下载器与 downloader 共用 file:相对路径 状态键，但不要同时写同一个状态文件。
+典型流程：先用 uploader 上传，目录结构和清单会留在会话里；需要恢复时用 downloader 指向同一会话或话题，目录会自动重建。TDLib 上传器与 uploader 共用同一套状态文件，可以在两者之间续传；TDLib 下载器用 file:相对路径 状态键记录完成项；Telethon downloader 不读状态文件，按目标文件是否存在跳过，两者不要混用同一个状态文件。
 
 ## 仓库结构
 

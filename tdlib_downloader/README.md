@@ -158,7 +158,7 @@ TDLib 返回的 Message.id 也是左移 20 位后的值。为了让 --ids / --mi
 
 ## 与其他工具的关系
 
-- 状态格式与 downloader/tg_download.py 的 file:相对路径 兼容，但两个下载器不要同时写同一个状态文件。
+- 状态使用 file:相对路径 键；downloader/tg_download.py 不读状态文件（按目标文件是否存在跳过），两者不要混用同一个状态文件。
 - 可以和 uploader/tg_upload.py、tdlib_uploader/td_upload.py 共用同一个会话/话题；下载器只读消息，不会修改上传状态。
 - TDLib 下载器不能和 tdlib_uploader 同时使用同一个 --data-dir；上传器运行时请给下载器另建数据目录，或先停上传器。
 - 首次登录的验证码通常发到已登录的 Telegram 客户端，不会发短信。
