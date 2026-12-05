@@ -15,6 +15,7 @@ started with Telethon can be resumed with this script (same state file).
 """
 import argparse
 import asyncio
+from collections import deque
 import getpass
 import json
 import math
@@ -324,6 +325,7 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
     new_files = 0
     new_bytes = 0
     t0 = time.time()
+    recent = deque(maxlen=20)
     processed = 0
     remaining = 0
     for rr, _dd, ffs in groups:
@@ -350,6 +352,7 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
             if fkey in done:
                 continue
             log(f"[{processed}/{total_files}] {relpath} ({human(size)})")
+            file_t0 = time.time()
             if size > LIMIT:
                 total_parts = math.ceil(size / LIMIT)
                 missing = [
@@ -383,13 +386,22 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
                 m = await retry_send(f"文件 {relpath}", lambda path=path: send_doc(c, chat_id, path))
                 save_state(state_f, key=fkey, kind="file", path=relpath, size=size, id=getattr(m, "id", None), ts=time.time())
                 done[fkey] = True
+            file_dt = max(0.001, time.time() - file_t0)
+            file_speed = size / file_dt
             new_files += 1
             new_bytes += size
             remaining = max(0, remaining - size)
-            elapsed = max(0.001, time.time() - t0)
-            speed = new_bytes / elapsed
-            eta = remaining / speed if speed > 0 else 0
-            log(f"  ✔ 已传 {new_files} 个新文件 / 本轮 {human(new_bytes)} / {human(speed)}/s / 剩余 {human(remaining)} / ETA {fmt_eta(eta)}")
+            # 秒传文件不代表真实网络速度，不纳入近期窗口
+            if file_dt >= 0.5:
+                recent.append((size, file_dt))
+            if recent:
+                recent_speed = sum(s for s, _ in recent) / max(0.001, sum(d for _, d in recent))
+            else:
+                recent_speed = file_speed
+            avg_speed = new_bytes / max(0.001, time.time() - t0)
+            eta = remaining / recent_speed if recent_speed > 0 else 0
+            file_speed_text = "秒传" if file_dt < 0.5 else f"{human(file_speed)}/s"
+            log(f"  ✔ 已传 {new_files} 个新文件 / 本文件 {human(size)} {file_dt:.1f}s {file_speed_text} / 近期 {human(recent_speed)}/s / 平均 {human(avg_speed)}/s / 剩余 {human(remaining)} / ETA {fmt_eta(eta)}")
             if MAX_FILES and new_files >= MAX_FILES:
                 log(f"达到 --max-files={MAX_FILES}，停止")
                 return new_files, False
