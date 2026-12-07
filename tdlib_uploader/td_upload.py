@@ -29,6 +29,8 @@ import time
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
+from shutdown_guard import countdown_shutdown
+
 try:
     from aiotdlib import Client, ClientSettings, ClientProxySettings, ClientProxyType
     from aiotdlib.api import InputMessageDocument, InputMessageText, MessageSendOptions
@@ -61,6 +63,7 @@ STATE = os.environ.get("TG_STATE", os.path.join(APP_DIR, "upload_state.jsonl"))
 PART_DIR = os.environ.get("TG_PART_DIR", os.path.join(APP_DIR, "parts"))
 LIMIT = env_int("TG_LIMIT", 1900 * 1024 * 1024)
 DATA_DIR = os.environ.get("TG_TDLIB_DATA", os.path.join(APP_DIR, "tdlib_data"))
+TDLIB_LIB = os.environ.get("TG_TDLIB_LIB", "")
 CODE_FILE = os.environ.get("TG_CODE_FILE", "")
 PASSWORD = os.environ.get("TG_2FA", "")
 PHONE = os.environ.get("TG_PHONE", "")
@@ -71,6 +74,7 @@ RETRY_WAIT = env_int("TG_RETRY_WAIT", 10)
 SKIP_HIDDEN = os.environ.get("TG_SKIP_HIDDEN", "1") != "0"
 THREAD_ID = 0
 SHUTDOWN = False
+SHUTDOWN_DELAY = env_int("TG_SHUTDOWN_DELAY", 60)
 MAX_FILES = 0
 DRY = False
 PIN = os.environ.get("TG_PIN_MARKERS", "1") != "0"
@@ -471,8 +475,8 @@ async def upload(c, chat_id, groups, total_files, total_bytes, done, state_f):
     return stats.new_files, not stats.max_reached
 
 async def main():
-    global SRC, CHAT, TOPIC, STATE, PART_DIR, LIMIT, DATA_DIR, CODE_FILE, PASSWORD, PHONE
-    global API_ID, API_HASH, RETRY, RETRY_WAIT, SKIP_HIDDEN, THREAD_ID, SHUTDOWN, MAX_FILES, DRY, PIN, PARALLEL
+    global SRC, CHAT, TOPIC, STATE, PART_DIR, LIMIT, DATA_DIR, TDLIB_LIB, CODE_FILE, PASSWORD, PHONE
+    global API_ID, API_HASH, RETRY, RETRY_WAIT, SKIP_HIDDEN, THREAD_ID, SHUTDOWN, SHUTDOWN_DELAY, MAX_FILES, DRY, PIN, PARALLEL
     ap = argparse.ArgumentParser(description="Telegram TDLib 批量上传器（支持论坛话题）")
     ap.add_argument("--src", default=SRC, help="源目录或单个文件")
     ap.add_argument("--chat", default=CHAT, help="目标会话：数字 id、@username、t.me/... 或 me")
@@ -481,6 +485,7 @@ async def main():
     ap.add_argument("--state", default=STATE, help="断点续传状态文件")
     ap.add_argument("--part-dir", default=PART_DIR, help="分卷临时目录")
     ap.add_argument("--data-dir", default=DATA_DIR, help="TDLib 数据库目录")
+    ap.add_argument("--tdlib-lib", default=TDLIB_LIB, help="libtdjson 路径；留空=aiotdlib 自带")
     ap.add_argument("--limit", type=int, default=LIMIT, help="单文件上限字节，默认 1.9GiB")
     ap.add_argument("--phone", default=PHONE, help="首次登录手机号（含区号）")
     ap.add_argument("--code-file", default=CODE_FILE, help="从文件读取登录验证码，适合无人值守")
@@ -491,6 +496,8 @@ async def main():
     ap.add_argument("--parallel", type=int, default=PARALLEL, help="同一目录内并发上传文件数（1-16，默认 1；目录之间串行）")
     ap.add_argument("--yes", action="store_true", help="跳过确认")
     ap.add_argument("--shutdown", action="store_true", help="全部完成后自动关机")
+    ap.add_argument("--shutdown-delay", type=int, default=SHUTDOWN_DELAY,
+                    help="关机倒计时秒数（默认 60；窗口内可取消）")
     ap.add_argument("--no-pin", action="store_true", help="不置顶目录标记")
     args = ap.parse_args()
 
@@ -500,6 +507,7 @@ async def main():
     STATE = args.state
     PART_DIR = args.part_dir
     DATA_DIR = args.data_dir
+    TDLIB_LIB = args.tdlib_lib.strip()
     LIMIT = args.limit
     if LIMIT <= 0:
         raise SystemExit("--limit 必须大于 0")
@@ -508,6 +516,7 @@ async def main():
     MAX_FILES = args.max_files
     PARALLEL = max(1, min(args.parallel, 16))
     SHUTDOWN = args.shutdown
+    SHUTDOWN_DELAY = max(0, int(args.shutdown_delay))
     DRY = args.dry_run
     PIN = (not args.no_pin) and os.environ.get("TG_PIN_MARKERS", "1") != "0"
     THREAD_ID = args.thread_id if args.thread_id else (TOPIC << 20 if TOPIC else 0)
@@ -545,6 +554,7 @@ async def main():
     log(f"状态记录 {len(done)} 条；待传 {pending} 个文件，{human(pending_bytes)}")
     log(f"目标 {CHAT or '(未设置)'} topic {TOPIC or '(主区)'}，TDLib thread_id {THREAD_ID}")
     log(f"TDLib 数据: {DATA_DIR} | 分卷上限 {human(LIMIT)} | 同目录并发 {PARALLEL}")
+    log(f"TDLib 二进制: {TDLIB_LIB or 'aiotdlib 自带'}")
 
     if DRY:
         print("DRY RUN，不发送")
@@ -585,6 +595,7 @@ async def main():
         files_directory=DATA_DIR,
         tdlib_verbosity=0,
         proxy_settings=build_proxy(),
+        library_path=TDLIB_LIB or None,
     )
     c = TDClient(s)
     log("启动 TDLib ...")
@@ -604,13 +615,18 @@ async def main():
         except BaseException as e:
             log(f"TDLib stop: {type(e).__name__}: {str(e)[:80]}")
     if SHUTDOWN and complete:
-        delay = env_int("TG_SHUTDOWN_DELAY", 30)
-        log(f"全部完成，{delay} 秒后自动关机")
-        await asyncio.sleep(delay)
-        cmd = os.environ.get("TG_SHUTDOWN_CMD", "systemctl poweroff")
-        rc = os.system(cmd)
-        if rc != 0:
-            os.system("dbus-send --system --print-reply --dest=org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager.PowerOff boolean:true")
+        log(f"全部完成，弹出关机倒计时（{SHUTDOWN_DELAY} 秒，可取消）")
+        done_shutdown = await asyncio.to_thread(
+            countdown_shutdown,
+            SHUTDOWN_DELAY,
+            title="上传完成",
+            text=f"全部文件已上传完成（{SHUTDOWN_DELAY} 秒后关机）",
+            poweroff_command=os.environ.get("TG_SHUTDOWN_CMD", "systemctl poweroff"),
+        )
+        if done_shutdown:
+            log("已执行关机")
+        else:
+            log("已取消自动关机，机器保持开机")
 
 if __name__ == "__main__":
     try:

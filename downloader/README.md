@@ -7,11 +7,12 @@
 
 - 下载前默认导出 **目录树.md** 和 **清单.csv**（相对路径、字节、消息 id、类型），可先用 --dry-run 核对。
 - 按 “📁” 标记重建多级目录；同名且大小一致的文件自动跳过。
-- 大文件 1MiB 分块、多连接并行下载，失败自动回退单连接。
+- 顺序模式（`--parallel 1`）下大文件 1MiB 分块、多连接并行下载，失败自动回退单连接。
+- 多文件并发（--parallel），每个文件独占一条连接；配合 TG_PROXIES 可让不同文件走不同代理。
 - 支持按扩展名、体积、日期、消息 id/区间过滤。
 - 支持论坛全部话题、按话题标题分目录。
 - 可选下载完成后自动关机（--shutdown）；有失败项时不会关机。
-- 支持 MTProxy（Fake-TLS）与 SOCKS5。
+- 支持 MTProxy（Fake-TLS）、SOCKS5、HTTP 代理；可配置多个代理，每条并发连接绑定一个。
 
 ## 环境
 
@@ -26,7 +27,7 @@
     ./run.sh --setup
 
 向导会询问 api_id / api_hash（在 https://my.telegram.org → API development tools 申请）、
-目标会话、话题、下载目录、代理和手机号，保存到 config.json（权限 0600），下次自动读取。
+目标会话、话题、下载目录、单代理或多代理池、连接数/并发数和手机号，保存到 config.json（权限 0600），下次自动读取。
 
 方式 B：环境变量
 
@@ -74,6 +75,10 @@
     ./run.sh --chat me --dest ./out \
       --proxy 'https://t.me/proxy?server=proxy.example.com&port=443&secret=0123456789abcdef0123456789abcdef'
 
+    # 多个代理 + 多文件并发：每条连接轮询绑定一个代理，最多 2 个文件同时下
+    TG_PROXIES='proxy1.example.com:443:0123456789abcdef0123456789abcdef:www.microsoft.com;socks5://user:pass@127.0.0.1:1080' \
+      ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads --parallel 2
+
 ## 配置项
 
 优先级：**命令行 > 环境变量 > config.json > 默认值**。
@@ -106,10 +111,12 @@
 | TG_SHUTDOWN | --shutdown | 1=全部成功后自动关机 | 0 |
 | TG_SHUTDOWN_DELAY | — | 关机倒计时秒数 | 30 |
 | TG_SHUTDOWN_CMD | — | 关机命令 | systemctl poweroff |
-| TG_PROXY | --proxy | MTProxy：host:port:secret[:sni] 或 t.me/proxy 链接 | 空=直连 |
+| TG_PROXIES | --proxies | 多代理，换行或分号分隔；每条连接绑定一个 | 空 |
+| TG_PROXY | --proxy | 单代理 MTProxy：host:port:secret[:sni] 或 t.me/proxy 链接 | 空=直连 |
 | TG_PROXY_HOST / PORT / SECRET / SNI | — | 拆分设置 MTProxy，SNI 默认 www.microsoft.com | 空 / 0 / 空 / 通用值 |
 | TG_SOCKS | --socks | SOCKS5：host:port[:user:pass] | 空 |
-| TG_CONNS | --conns | 大文件并行连接数（1=单线程） | 4 |
+| TG_CONNS | --conns | 连接池大小；只给代理池时=代理数，1=单连接 | 4 |
+| TG_PARALLEL | --parallel | 同时下载的文件数；0=自动（有代理池=代理数，否则 1） | 0 |
 | TG_PIECE | — | 并行分块大小（字节） | 1 MiB |
 | TG_BIG_THRESHOLD | — | 超过此体积才并行（字节） | 20 MiB |
 | TG_CONFIG | — | 配置文件路径 | ./config.json |
@@ -130,13 +137,15 @@
 - 先写 “文件名.part”，完整写完才改名，中途断开不会留下看起来完整的半文件。
 - 重跑同一条命令：已存在且大小一致的文件自动跳过，.part 重新下载。
 - 终端两行显示：当前文件 + 单行进度条；完成记录独立成行。
+- --parallel>1 时显示一行聚合进度（完成数/总数、总速度、ETA、活跃文件数），不再显示单个文件进度条。
 - 输出重定向到日志时，自动改为每 5 秒打印一行。
 
 ## 常见问题
 
 - **缺少 API 凭据**：运行 ./run.sh --setup，或设置 TG_API_ID / TG_API_HASH。
 - **无法连接**：直连被墙时用 MTProxy 或 SOCKS5；换线路后重跑即可续传。
-- **下载速度慢**：单连接常被限速，可调大 --conns；也受代理线路和账号限制。
+- **下载速度慢**：单连接常被限速。单个大文件用 `--parallel 1 --conns N` 分块并行；`--parallel>1` 时按文件并发、不会对单个大文件分块，多个文件可用 `--proxies` 把连接分散到不同线路。也受账号总限速与线路限制。
+- **多代理注意**：同一 session 的 auth key 经不同出口 IP 并发连接，可能触发 Telegram AuthKeyDuplicated 并使 session 失效；首次先小文件验证，生产建议不同出口用独立账号/session。
 - **找不到消息 id**：先用 --dry-run --show-ids 列出；群/频道链接 t.me/c/.../123 末尾数字是消息 id，话题链接末尾是话题根 id。
 - **论坛话题下载不完整**：确认 --topic 用的是话题根消息 id；或用 --all-topics。
 

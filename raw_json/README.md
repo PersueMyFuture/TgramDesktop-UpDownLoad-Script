@@ -16,6 +16,7 @@
 | `raw_td.py` | ctypes 封装：请求/响应、登录、代理、发送文本/文档、历史枚举、文件下载 |
 | `upload_core.py` | 与传输层无关的上传业务：扫描目录、📁 目录标记、分卷、状态、进度 |
 | `upload_raw.py` | 上传 CLI + RawBackend |
+| `shutdown_guard.py` | 上传完成后的关机倒计时窗口 |
 | `download_raw.py` | 下载 CLI：枚举话题历史、按 📁 重建目录、下载/合并分卷、状态续传、并发 |
 | `run_upload.sh` / `run_download.sh` | 进入本目录后调用 Python 的薄封装 |
 
@@ -106,7 +107,7 @@ cd raw_json
 - `--max-files N`：本轮最多上传多少个完整文件，便于试跑。
 - `--dry-run`：只扫描/统计，不连接 Telegram。
 - `--no-pin`：不置顶每个 📁 目录标记。
-- `--shutdown`：全部完成后 30 秒关机。
+- `--shutdown`：全部完成后弹出 60 秒倒计时窗口，窗口内可取消；`--shutdown-delay N` 可改秒数。没有图形会话/zenity 时跳过自动关机。
 - `--thread-id 44040192`：兼容旧参数，等价于 `--topic 42`（`thread_id >> 20`）。
 
 上传行为与 `tdlib_uploader` 一致：目录之间串行；同一目录内最多 `--parallel` 个文件并发；每个目录先发 `📁 path`；大文件先切分卷再逐卷发送，发完删除临时卷；状态文件支持断点续传。

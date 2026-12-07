@@ -27,6 +27,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)
 
 from raw_td import RawTDClient
+from shutdown_guard import countdown_shutdown
 from upload_core import human, load_state, scan, upload
 
 
@@ -145,6 +146,8 @@ async def amain():
                     help="同一目录内并发上传文件数（默认 4，最大 16）")
     ap.add_argument("--max-files", type=int, default=0, help="本轮最多上传多少个文件")
     ap.add_argument("--shutdown", action="store_true", help="全部完成后自动关机")
+    ap.add_argument("--shutdown-delay", type=int, default=env_int("TG_SHUTDOWN_DELAY", 60),
+                    help="关机倒计时秒数（默认 60；窗口内可取消）")
     ap.add_argument("--no-pin", action="store_true", help="不置顶目录标记")
     ap.add_argument("--dry-run", action="store_true", help="只扫描并打印，不连接 Telegram")
     ap.add_argument("--data-dir", default=DEFAULT_DATA, help="TDLib 数据库根目录（database/ 与 files/）")
@@ -257,12 +260,19 @@ async def amain():
         lock_f.close()
 
     if args.shutdown:
-        log("全部完成，30 秒后自动关机")
-        await asyncio.sleep(30)
-        rc = os.system("systemctl poweroff")
-        if rc != 0:
-            os.system("dbus-send --system --print-reply --dest=org.freedesktop.login1 "
-                      "/org/freedesktop/login1 org.freedesktop.login1.Manager.PowerOff boolean:true")
+        delay = max(0, int(args.shutdown_delay))
+        log(f"全部完成，弹出关机倒计时（{delay} 秒，可取消）")
+        done_shutdown = await asyncio.to_thread(
+            countdown_shutdown,
+            delay,
+            title="上传完成",
+            text=f"全部文件已上传完成（{delay} 秒后关机）",
+            poweroff_command=os.environ.get("TG_SHUTDOWN_CMD", "systemctl poweroff"),
+        )
+        if done_shutdown:
+            log("已执行关机")
+        else:
+            log("已取消自动关机，机器保持开机")
 
 
 def main():

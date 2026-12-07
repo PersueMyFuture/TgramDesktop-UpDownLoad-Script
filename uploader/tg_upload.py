@@ -32,6 +32,8 @@ if os.path.isdir(os.path.join(APP_DIR, "vendor")):
     sys.path.insert(0, os.path.join(APP_DIR, "vendor"))
 sys.path.insert(0, APP_DIR)
 
+from shutdown_guard import countdown_shutdown
+
 try:
     from telethon import TelegramClient, functions, types
     from telethon.sessions import StringSession
@@ -58,6 +60,7 @@ PROXY_PORT = int(os.environ.get("TG_PROXY_PORT", "0") or 0)
 PROXY_SECRET = os.environ.get("TG_PROXY_SECRET", "")
 PROXY_SNI = os.environ.get("TG_PROXY_SNI", "www.microsoft.com")
 SOCKS = os.environ.get("TG_SOCKS", "")           # SOCKS5 代理 host:port[:user:pass]（需 python-socks）
+PROXIES = os.environ.get("TG_PROXIES", "")       # 多代理池：换行/分号分隔；每连接轮询一个代理
 
 SRC = os.environ.get("TG_SRC", "")              # 源文件或目录
 TREE_FILE = os.environ.get("TG_TREE_FILE", "")  # 目录树导出路径（.md）；留空则只打印
@@ -65,7 +68,7 @@ TREE_UPLOAD = os.environ.get("TG_TREE_UPLOAD", "1") not in ("0", "false", "no") 
 MANIFEST_UPLOAD = os.environ.get("TG_MANIFEST_UPLOAD", "1") not in ("0", "false", "no")  # 上传前先发清单
 PIN_MARKERS = os.environ.get("TG_PIN_MARKERS", "1") not in ("0", "false", "no")      # 目录标记自动置顶
 SHUTDOWN = os.environ.get("TG_SHUTDOWN", "0") not in ("0", "false", "no")            # 完成后自动关机
-SHUTDOWN_DELAY = int(os.environ.get("TG_SHUTDOWN_DELAY", "30"))
+SHUTDOWN_DELAY = int(os.environ.get("TG_SHUTDOWN_DELAY", "60"))
 SHUTDOWN_CMD = os.environ.get("TG_SHUTDOWN_CMD", "systemctl poweroff")
 STATE_FILE = os.environ.get("TG_STATE", os.path.join(APP_DIR, "upload_state.jsonl"))
 PART_DIR = os.environ.get("TG_PART_DIR", os.path.join(APP_DIR, "parts"))
@@ -79,7 +82,8 @@ FORCE_DOCUMENT = os.environ.get("TG_FORCE_DOCUMENT", "1") not in ("0", "false", 
 SKIP_HIDDEN = os.environ.get("TG_SKIP_HIDDEN", "1") not in ("0", "false", "no")
 DIR_MARKER = "📁 {path}"                        # 每个目录前的分隔消息
 PART_FMT = "{name}.part{n:03d}"
-CONNS = int(os.environ.get("TG_CONNS", "6"))     # 并发连接数（>1MB 的文件分块并行上传；1=关闭）
+CONNS = int(os.environ.get("TG_CONNS", "6"))     # 连接池大小（分块并行/多文件并发共用）
+PARALLEL = int(os.environ.get("TG_PARALLEL", "0") or 0)  # 多文件并发数；0=自动（有代理池时=代理数，否则 1）
 BIG_THRESHOLD = int(os.environ.get("TG_BIG_THRESHOLD", str(1 * 1024 * 1024)))  # 超过该大小走分块并行（默认 1MB）
 CHUNK = 512 * 1024                               # 分块大小
 # =========================================================================================
@@ -237,23 +241,61 @@ def poweroff():
 
 # ------------------------------ 登录 ------------------------------
 
-def _client_kwargs():
-    kwargs = dict(connection_retries=2, timeout=60, request_retries=3)
-    proxy_desc = ""
+def _parse_proxy_entry(txt):
+    """解析单个代理：host:port:secret[:sni] / t.me/proxy 链接 / socks5://... / http://..."""
+    from urllib.parse import parse_qs, unquote, urlparse
+    s = (txt or "").strip()
+    if not s:
+        return None
+    if "proxy?server=" in s or s.startswith("tg://proxy"):
+        q = parse_qs(s.split("?", 1)[-1])
+        server = unquote(q.get("server", [""])[0])
+        port = q.get("port", [""])[0]
+        secret = q.get("secret", [""])[0]
+        if not (server and port and secret):
+            die(f"代理链接缺少 server/port/secret：{s[:80]}")
+        try:
+            port_i = int(port)
+        except ValueError:
+            die(f"代理端口不对：{port}")
+        sni = q.get("sni", [""])[0] or PROXY_SNI
+        return {"kind": "mtproxy", "host": server, "port": port_i, "secret": secret,
+                "sni": sni, "desc": f"MTProxy {server}:{port_i}"}
+    if s.startswith(("socks5://", "socks://", "http://", "https://")):
+        u = urlparse(s)
+        if not (u.hostname and u.port):
+            die(f"代理地址应为 scheme://[user:pass@]host:port：{s[:80]}")
+        kind = "http" if u.scheme in ("http", "https") else "socks5"
+        return {"kind": kind, "host": u.hostname, "port": int(u.port),
+                "username": unquote(u.username) if u.username else "",
+                "password": unquote(u.password) if u.password else "",
+                "desc": f"{kind.upper()} {u.hostname}:{u.port}"}
+    parts = s.split(":")
+    if len(parts) >= 3:
+        try:
+            port_i = int(parts[1])
+        except ValueError:
+            die(f"代理端口不对：{parts[1]}")
+        sni = parts[3] if len(parts) > 3 else PROXY_SNI
+        return {"kind": "mtproxy", "host": parts[0], "port": port_i, "secret": parts[2],
+                "sni": sni, "desc": f"MTProxy {parts[0]}:{port_i}"}
+    die(f"代理格式无法识别：{s[:80]}（支持 host:port:secret[:sni]、t.me/proxy 链接、socks5://、http://）")
+
+
+def _parse_proxies(raw):
+    return [_parse_proxy_entry(x) for x in re.split(r"[\n;]+", raw or "") if x.strip()]
+
+
+def _legacy_proxy_spec():
     if SOCKS:
         parts = SOCKS.split(":")
         if len(parts) < 2:
             die("TG_SOCKS 格式应为 host:port[:user:pass]")
-        try:
-            import python_socks  # noqa: F401
-        except ImportError:
-            die("使用 SOCKS5 需要 python-socks：pip install python-socks")
-        p = dict(proxy_type="socks5", addr=parts[0], port=int(parts[1]))
-        if len(parts) >= 4:
-            p.update(username=parts[2], password=parts[3])
-        kwargs["proxy"] = p
-        proxy_desc = f"（SOCKS5 {parts[0]}:{parts[1]}）"
-    elif PROXY or (PROXY_HOST and PROXY_PORT and PROXY_SECRET):
+        return {"kind": "socks5", "host": parts[0], "port": int(parts[1]),
+                "username": parts[2] if len(parts) >= 4 else "",
+                "password": parts[3] if len(parts) >= 4 else "",
+                "desc": f"SOCKS5 {parts[0]}:{parts[1]}"}
+    if PROXY or (PROXY_HOST and PROXY_PORT and PROXY_SECRET):
         if PROXY:
             parts = PROXY.split(":")
             if len(parts) < 3:
@@ -262,24 +304,58 @@ def _client_kwargs():
             sni = parts[3] if len(parts) > 3 else PROXY_SNI
         else:
             host, port, secret, sni = PROXY_HOST, PROXY_PORT, PROXY_SECRET, PROXY_SNI
+        return {"kind": "mtproxy", "host": host, "port": port, "secret": secret,
+                "sni": sni, "desc": f"MTProxy {host}:{port}"}
+    return None
+
+
+def _build_proxy_kwargs(spec):
+    if not spec:
+        return {}, ""
+    kind = spec["kind"]
+    if kind == "mtproxy":
         try:
             from faketls_conn import ConnectionTcpMTProxyFakeTLS
         except ImportError:
             die("使用了 MTProxy Fake-TLS，但缺少 faketls_conn.py / TelethonFakeTLS 依赖")
-        kwargs.update(connection=ConnectionTcpMTProxyFakeTLS, proxy=(host, port, secret, sni))
-        proxy_desc = f"（MTProxy {host}:{port}）"
+        return ({"connection": ConnectionTcpMTProxyFakeTLS,
+                 "proxy": (spec["host"], spec["port"], spec["secret"], spec["sni"])},
+                f"（{spec['desc']}）")
+    if kind in ("socks5", "http"):
+        if kind == "socks5":
+            try:
+                import python_socks  # noqa: F401
+            except ImportError:
+                die("使用 SOCKS5 需要 python-socks：pip install python-socks")
+        p = dict(proxy_type=kind, addr=spec["host"], port=spec["port"])
+        if spec.get("username"):
+            p.update(username=spec["username"], password=spec.get("password", ""))
+        return {"proxy": p}, f"（{spec['desc']}）"
+    die(f"未知代理类型：{kind}")
+
+
+def _client_kwargs(proxy_spec=None):
+    kwargs = dict(connection_retries=2, timeout=60, request_retries=3)
+    if proxy_spec is None:
+        if PROXIES:
+            specs = _parse_proxies(PROXIES)
+            proxy_spec = specs[0] if specs else _legacy_proxy_spec()
+        else:
+            proxy_spec = _legacy_proxy_spec()
+    pk, proxy_desc = _build_proxy_kwargs(proxy_spec)
+    kwargs.update(pk)
     return kwargs, proxy_desc
 
 
-def make_client(session_path):
-    kwargs, proxy_desc = _client_kwargs()
+def make_client(session_path, proxy_spec=None):
+    kwargs, proxy_desc = _client_kwargs(proxy_spec)
     os.makedirs(os.path.dirname(os.path.abspath(session_path)) or ".", exist_ok=True)
     return TelegramClient(session_path, API_ID, API_HASH, **kwargs), proxy_desc
 
 
-def make_client_from_session(session_str):
+def make_client_from_session(session_str, proxy_spec=None):
     """用导出的 StringSession 再开一条独立连接（同一账号，独立 TCP）。"""
-    kwargs, _ = _client_kwargs()
+    kwargs, _ = _client_kwargs(proxy_spec)
     return TelegramClient(StringSession(session_str), API_ID, API_HASH, **kwargs)
 
 
@@ -292,30 +368,37 @@ def export_session_string(client):
     return ss.save()
 
 
-async def open_pool(main_client, conns):
-    """返回 [main_client] + 额外连接，用于分块并行上传。"""
+async def open_pool(main_client, conns, proxy_specs=None):
+    """返回 [main_client] + 额外连接；每条连接按 proxy_specs 轮询绑定一个代理。"""
+    specs = proxy_specs or []
+    n = max(conns, len(specs) if specs else 1)
     pool = [main_client]
-    if conns <= 1:
+    pool_specs = [specs[0] if specs else None]
+    if n <= 1:
         return pool
     try:
         ss = export_session_string(main_client)
     except Exception as e:
         log(f"无法导出 session 供并发使用（{type(e).__name__}），退回单连接")
         return pool
-    for i in range(conns - 1):
+    for i in range(n - 1):
+        spec = specs[(i + 1) % len(specs)] if specs else None
         try:
-            c = make_client_from_session(ss)
+            c = make_client_from_session(ss, spec)
             await c.connect()
             if not await c.is_user_authorized():
                 await c.disconnect()
-                log("并发连接未授权，退回单连接")
+                log("并发连接未授权，退回已有连接")
                 break
             pool.append(c)
+            pool_specs.append(spec)
         except Exception as e:
-            log(f"并发连接 {i + 2} 打开失败（{type(e).__name__}: {str(e)[:80]}），继续用已有 {len(pool)} 条")
-            break
+            name = (spec or {}).get("desc", "默认代理")
+            log(f"并发连接 {i + 2} 打开失败（{name}：{type(e).__name__}: {str(e)[:80]}），继续用已有 {len(pool)} 条")
+            continue
     if len(pool) > 1:
-        log(f"并发连接: {len(pool)} 条")
+        labels = [(s or {}).get("desc", "默认") for s in pool_specs]
+        log(f"并发连接: {len(pool)} 条（" + " | ".join(labels) + "）")
     return pool
 
 
@@ -357,12 +440,12 @@ async def manual_login(client):
     log("登录成功，session 已保存，继续执行")
 
 
-async def _connect_once(session_path, force=False):
+async def _connect_once(session_path, force=False, proxy_spec=None):
     if force:
         if os.path.exists(session_path + ".session"):
             os.replace(session_path + ".session", session_path + ".bak.session")
             log("旧 session 已备份为 *.bak.session")
-    client, proxy_desc = make_client(session_path)
+    client, proxy_desc = make_client(session_path, proxy_spec)
     try:
         await client.connect()
     except AuthKeyDuplicatedError:
@@ -370,7 +453,7 @@ async def _connect_once(session_path, force=False):
         if os.path.exists(session_path + ".session"):
             os.replace(session_path + ".session", session_path + ".bad.session")
         log("session 失效（AuthKeyDuplicated），已备份，转手动登录")
-        client, proxy_desc = make_client(session_path)
+        client, proxy_desc = make_client(session_path, proxy_spec)
         await client.connect()
     if not await client.is_user_authorized():
         await manual_login(client)
@@ -379,12 +462,12 @@ async def _connect_once(session_path, force=False):
     return client
 
 
-async def connect_or_login(session_path, force=False, retries=None):
+async def connect_or_login(session_path, force=False, retries=None, proxy_spec=None):
     retries = retries or CONNECT_RETRIES
     last = None
     for attempt in range(1, retries + 1):
         try:
-            return await _connect_once(session_path, force=force)
+            return await _connect_once(session_path, force=force, proxy_spec=proxy_spec)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as e:
@@ -530,6 +613,115 @@ class Progress:
         ACTIVE_PROG = None
 
 
+class ParallelProgress:
+    """多文件并发的聚合进度：一行总进度（总字节/速度/ETA/活跃数）+ 完成记录。"""
+
+    def __init__(self, total_files, total_bytes, tty=None):
+        self.total_files = max(total_files, 1)
+        self.total_bytes = max(total_bytes, 1)
+        self.files_done = 0
+        self.bytes_done = 0
+        self.active = {}
+        self.totals = {}
+        self.t0 = time.time()
+        self.speed = 0.0
+        self.last_t = self.t0
+        self.last_b = 0
+        self.last_draw = 0.0
+        self.drawn = False
+        self.tty = sys.stdout.isatty() if tty is None else tty
+        global ACTIVE_PROG
+        ACTIVE_PROG = self
+
+    def _width(self):
+        return shutil.get_terminal_size((100, 24)).columns
+
+    def _sent(self):
+        return min(self.bytes_done + sum(self.active.values()), self.total_bytes)
+
+    def _bar_text(self):
+        done = self._sent()
+        pct = min(done / self.total_bytes * 100, 100.0)
+        cols = self._width()
+        el = max(time.time() - self.t0, 0.001)
+        avg = done / el
+        sp = self.speed or avg
+        eta = (self.total_bytes - done) / sp if sp > 0 else 0
+        head = f"[{min(self.files_done, self.total_files)}/{self.total_files}] {pct:5.1f}%"
+        mid = f"{human(done)}/{human(self.total_bytes)}  {human(sp)}/s  剩余 {fmt_eta(eta)}  并发 {len(self.active)}"
+        bar_w = max(min(cols - len(head) - len(mid) - 8, 30), 8)
+        filled = int(bar_w * pct / 100)
+        bar = "█" * filled + "░" * (bar_w - filled)
+        return (f"{head} |{bar}| {mid}")[:cols]
+
+    def _draw(self):
+        if not self.tty:
+            return
+        if self.drawn:
+            sys.stdout.write("\r\033[K")
+        sys.stdout.write(self._bar_text() + "\033[K")
+        sys.stdout.flush()
+        self.drawn = True
+
+    def clear_lines(self):
+        if self.tty and self.drawn:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self.drawn = False
+
+    def after_log(self):
+        if self.tty:
+            self._draw()
+
+    def file_start(self, name, size):
+        self.active[name] = 0
+        self.totals[name] = max(int(size or 0), 1)
+        if not self.tty:
+            print(f"▶ {name}  {human(size)}", flush=True)
+        self.last_draw = 0.0
+
+    def update(self, cur, tot, name=""):
+        if name:
+            self.active[name] = min(cur, self.totals.get(name, tot or cur))
+        now = time.time()
+        if now - self.last_t >= 1.0:
+            sent = self._sent()
+            inst = max((sent - self.last_b) / (now - self.last_t), 0.0)
+            self.speed = inst if self.speed <= 0 else self.speed * 0.7 + inst * 0.3
+            self.last_t, self.last_b = now, sent
+        if self.tty:
+            if now - self.last_draw >= 0.2:
+                self._draw()
+                self.last_draw = now
+        elif now - self.last_draw >= 5.0:
+            print(self._bar_text(), flush=True)
+            self.last_draw = now
+
+    def file_done(self, name, size, secs):
+        size = size or 0
+        self.files_done += 1
+        self.bytes_done += size
+        self.active.pop(name, None)
+        self.totals.pop(name, None)
+        self.clear_lines()
+        mark = "✔" if secs is not None else "↷"
+        extra = f"  {secs:.1f}s  {human(size / secs) if secs else ''}/s" if secs else ""
+        print(f"{mark} [{self.files_done}/{self.total_files}] {name}  {human(size)}{extra}", flush=True)
+        self.last_draw = 0.0
+
+    def file_failed(self, name):
+        self.active.pop(name, None)
+        self.totals.pop(name, None)
+        self.clear_lines()
+        print(f"✘ {name}", flush=True)
+        self.last_draw = 0.0
+
+    def close(self):
+        global ACTIVE_PROG
+        self.clear_lines()
+        ACTIVE_PROG = None
+
+
 def fmt_eta(sec):
     sec = int(sec)
     if sec <= 0:
@@ -641,9 +833,10 @@ async def _upload_big_parallel(clients, ent, path, name, caption, progress=None,
 
 
 async def send_part_parallel(clients, ent, path, name, caption="", progress=None, label="", base=0):
-    """>10MB 的文件切成 512KB 分块，多条连接并发写同一个 file_id（与 Telegram Desktop 同策略）。"""
+    """超过 BIG_THRESHOLD（默认 1MB）的文件切成 512KB 分块，多条连接并发写同一个 file_id（与 Telegram Desktop 同策略）。"""
     size = os.path.getsize(path)
-    if len(clients) <= 1 or size <= BIG_THRESHOLD:
+    # --as-media 需要让 Telegram 按媒体处理（可能转码）；分块上传固定按文档发送，故回退单连接 send_file。
+    if len(clients) <= 1 or size <= BIG_THRESHOLD or not FORCE_DOCUMENT:
         return await send_part(clients[0], ent, path, name, caption, progress, label, base)
     for attempt in range(RETRY):
         try:
@@ -796,6 +989,137 @@ async def upload_all(clients, ent, src, groups, total_bytes, state_path, yes=Fal
     log(f"全部完成：{total_files} 个文件，分卷 {parts_sent} 个，耗时 {(time.time() - t0) / 60:.1f} 分钟")
 
 
+async def upload_all_parallel(clients, ent, src, groups, total_bytes, state_path, yes=False, parallel=4):
+    """多文件并发上传：每个 worker 占一条连接/代理；同目录文件并行，目录标记仍串行先发。"""
+    done = load_state(state_path)
+    total_files = sum(len(fs) for _, _, fs in groups)
+    prog = ParallelProgress(total_files, total_bytes)
+    state_lock = asyncio.Lock()
+    big_lock = asyncio.Lock()
+    parts_sent = 0
+    failed = 0
+    t0 = time.time()
+    log(f"目标: {CHAT}" + (f"（话题 {TOPIC_ID}）" if TOPIC else "") + f" | 已完成记录: {len(done)}")
+    log(f"终端进度：{'单行刷新' if prog.tty else '每 5 秒采样'}；多文件并发 {parallel}")
+    with open(state_path, "a", encoding="utf-8") as sf:
+        base = os.path.basename(os.path.abspath(src)) or "upload"
+        metas = []
+        if TREE_UPLOAD:
+            metas.append((f"{base}-目录树.md", render_tree(src, groups)[0]))
+        if MANIFEST_UPLOAD:
+            metas.append((f"{base}-清单.csv", render_manifest(groups)))
+        for name, text in metas:
+            key = "meta:" + name
+            if key in done:
+                log(f"{name} 已上传，跳过")
+                continue
+            log(f"先上传文件树/清单: {name}")
+            path = write_temp(name, text)
+            mid = await send_part_parallel([clients[0]], ent, path, name, caption=f"📄 {name}", label=name)
+            save_state(sf, key=key, id=mid, ts=time.time(), kind="meta", name=name)
+            done[key] = {"key": key, "id": mid}
+        for rel, d, files in groups:
+            marker_key = "dir:" + rel
+            if rel and marker_key not in done:
+                if not yes:
+                    log(f"将发送目录标记: {DIR_MARKER.format(path=rel)}")
+                mid = await send_text(clients[0], ent, DIR_MARKER.format(path=rel))
+                save_state(sf, key=marker_key, id=mid, ts=time.time(), kind="text", text=rel)
+                done[marker_key] = {"key": marker_key, "id": mid}
+                await pin_message(clients[0], ent, mid)
+            pending = []
+            for name in files:
+                relpath = os.path.join(rel, name) if rel else name
+                p = os.path.join(d, name)
+                size = os.path.getsize(p)
+                if size > LIMIT:
+                    total_parts = -(-size // LIMIT)
+                    need = [i + 1 for i in range(total_parts) if f"part:{relpath}:{i + 1}" not in done]
+                    if not need:
+                        log(f"{relpath} 已全部分卷上传，跳过")
+                        prog.file_done(relpath, size, None)
+                        continue
+                    log(f"{relpath} {human(size)} 超过上限，分 {total_parts} 卷（待传 {len(need)}）")
+                    pending.append({"relpath": relpath, "path": p, "name": name,
+                                    "size": size, "parts": total_parts})
+                else:
+                    key = "file:" + relpath
+                    if key in done:
+                        log(f"{relpath} 已上传，跳过")
+                        prog.file_done(relpath, size, None)
+                        continue
+                    pending.append({"relpath": relpath, "path": p, "name": name,
+                                    "size": size, "parts": 1})
+            if not pending:
+                continue
+            workers = max(1, min(parallel, len(clients)))
+            queue = asyncio.Queue()
+            for c in clients[:workers]:
+                queue.put_nowait(c)
+
+            async def one(item):
+                nonlocal parts_sent, failed
+                cli = await queue.get()
+                relpath = item["relpath"]
+                prog.file_start(relpath, item["size"])
+                ft0 = time.time()
+                try:
+                    if item["parts"] > 1:
+                        outs = []
+                        tmpdir = os.path.join(PART_DIR, re.sub(r"[^0-9A-Za-z_.-]", "_", relpath))
+                        try:
+                            async with big_lock:
+                                outs = split_parts(item["path"], tmpdir)
+                                part_base = 0
+                                for part_path, part_name, i, total in outs:
+                                    key = f"part:{relpath}:{i}"
+                                    if key in done:
+                                        part_base += os.path.getsize(part_path)
+                                        continue
+                                    mid = await send_part_parallel(
+                                        [cli], ent, part_path, part_name,
+                                        caption=f"{relpath} 分卷 {i}/{total}",
+                                        progress=prog, base=part_base, label=relpath)
+                                    async with state_lock:
+                                        save_state(sf, key=key, id=mid, ts=time.time(), kind="file",
+                                                   path=relpath, part=i, size=os.path.getsize(part_path))
+                                        done[key] = {"key": key}
+                                    parts_sent += 1
+                                    part_base += os.path.getsize(part_path)
+                                    log(f"  ✔ {part_name}  mid={mid}")
+                        finally:
+                            for part_path, *_ in outs:
+                                try:
+                                    os.remove(part_path)
+                                except OSError:
+                                    pass
+                            if outs:
+                                shutil.rmtree(os.path.dirname(outs[0][0]), ignore_errors=True)
+                    else:
+                        mid = await send_part_parallel([cli], ent, item["path"], item["name"],
+                                                       progress=prog, label=relpath)
+                        async with state_lock:
+                            save_state(sf, key="file:" + relpath, id=mid, ts=time.time(),
+                                       kind="file", path=relpath, size=item["size"])
+                            done["file:" + relpath] = {"key": "file:" + relpath}
+                        log(f"{relpath} {human(item['size'])}  mid={mid}")
+                    prog.file_done(relpath, item["size"], time.time() - ft0)
+                except Exception as e:
+                    failed += 1
+                    log(f"✘ {relpath} 上传失败：{type(e).__name__}: {str(e)[:120]}")
+                    prog.file_failed(relpath)
+                finally:
+                    queue.put_nowait(cli)
+
+            await asyncio.gather(*[asyncio.create_task(one(item)) for item in pending])
+    prog.close()
+    if failed:
+        log(f"结束：{total_files} 个文件，失败 {failed} 个，新增分卷 {parts_sent} 个，"
+            f"耗时 {(time.time() - t0) / 60:.1f} 分钟（重跑同一命令会只补失败项）")
+    else:
+        log(f"全部完成：{total_files} 个文件，新增分卷 {parts_sent} 个，耗时 {(time.time() - t0) / 60:.1f} 分钟")
+
+
 # ------------------------------ main ------------------------------
 
 TOPIC_ID = None
@@ -814,19 +1138,40 @@ def parse_args():
     ap.add_argument("--yes", "-y", action="store_true", help="跳过确认提示")
     ap.add_argument("--login", action="store_true", help="强制重新登录（旧 session 备份）")
     ap.add_argument("--limit", type=int, default=LIMIT, help="单文件上限字节数，超出分卷（默认 1.9GiB）")
-    ap.add_argument("--conns", type=int, default=CONNS, help="并发连接数（默认 6，1=单连接）")
+    ap.add_argument("--conns", type=int, default=None, help="连接池大小（默认 6；只给 --proxies 时=代理数；多文件并发/大文件分块共用）")
+    ap.add_argument("--parallel", type=int, default=None, help="多文件并发数（默认：有 --proxies 时=代理数，否则 1；1=顺序上传）")
+    ap.add_argument("--proxies", default=None, help="多代理池：换行/分号分隔，支持 host:port:secret[:sni]、t.me/proxy 链接、socks5://、http://")
     ap.add_argument("--as-media", action="store_true", help="允许 Telegram 转码/压缩（默认按原文件发送）")
     ap.add_argument("--resume", action="store_true", help="从上传记录续传（默认行为）")
     ap.add_argument("--no-tree-upload", action="store_true", help="不先上传目录树 .md（默认先传）")
     ap.add_argument("--no-manifest", action="store_true", help="不先上传清单 .csv（默认先传）")
     ap.add_argument("--no-pin", action="store_true", help="目录标记不自动置顶（默认置顶）")
     ap.add_argument("--shutdown", action="store_true", help="全部完成后自动关机（默认不关）")
+    ap.add_argument("--shutdown-delay", type=int, default=SHUTDOWN_DELAY,
+                    help="关机倒计时秒数（默认 60；窗口内可取消）")
     return ap.parse_args()
 
 
 async def amain():
-    global TOPIC_ID, LIMIT, FORCE_DOCUMENT, CONNS, TREE_UPLOAD, MANIFEST_UPLOAD, PIN_MARKERS, SHUTDOWN
+    global TOPIC_ID, LIMIT, FORCE_DOCUMENT, CONNS, PARALLEL, PROXIES, TREE_UPLOAD, MANIFEST_UPLOAD, PIN_MARKERS, SHUTDOWN, SHUTDOWN_DELAY
     args = parse_args()
+    if args.proxies is not None:
+        PROXIES = args.proxies
+    specs = _parse_proxies(PROXIES)
+    if args.conns is not None:
+        CONNS = max(1, args.conns)
+    elif specs:
+        CONNS = max(1, len(specs))
+    else:
+        CONNS = max(1, CONNS)
+    if args.parallel is not None:
+        PARALLEL = max(1, args.parallel)
+    elif PARALLEL <= 0:
+        PARALLEL = len(specs) if specs else 1
+    if PARALLEL > CONNS:
+        CONNS = PARALLEL
+    if specs:
+        log(f"代理池: {len(specs)} 个（" + " | ".join(s["desc"] for s in specs) + "）")
     if args.no_tree_upload:
         TREE_UPLOAD = False
     if args.no_manifest:
@@ -835,8 +1180,8 @@ async def amain():
         PIN_MARKERS = False
     if args.shutdown:
         SHUTDOWN = True
+    SHUTDOWN_DELAY = max(0, int(args.shutdown_delay))
     LIMIT = args.limit
-    CONNS = max(1, args.conns)
     FORCE_DOCUMENT = not args.as_media
     src = args.file or args.src or args.src_pos
     if not src:
@@ -866,17 +1211,31 @@ async def amain():
             return
 
     require_api()
-    client = await connect_or_login(SESSION, force=args.login)
-    pool = await open_pool(client, CONNS)
+    client = await connect_or_login(SESSION, force=args.login,
+                                    proxy_spec=specs[0] if specs else None)
+    pool = await open_pool(client, CONNS, specs)
     try:
         ent = await client.get_entity(chat)
         title = getattr(ent, "title", None) or getattr(ent, "username", None) or chat
         log(f"目标会话: {title}（id={ent.id}）")
-        await upload_all(pool, ent, src, groups, total_bytes, STATE_FILE, yes=args.yes)
+        if PARALLEL > 1:
+            await upload_all_parallel(pool, ent, src, groups, total_bytes, STATE_FILE,
+                                      yes=args.yes, parallel=PARALLEL)
+        else:
+            await upload_all(pool, ent, src, groups, total_bytes, STATE_FILE, yes=args.yes)
         if SHUTDOWN:
-            log(f"传输完成，{SHUTDOWN_DELAY} 秒后自动关机（按 Ctrl+C 取消）")
-            await asyncio.sleep(SHUTDOWN_DELAY)
-            poweroff()
+            log(f"传输完成，弹出关机倒计时（{SHUTDOWN_DELAY} 秒，可取消）")
+            done_shutdown = await asyncio.to_thread(
+                countdown_shutdown,
+                SHUTDOWN_DELAY,
+                title="上传完成",
+                text=f"全部文件已上传完成（{SHUTDOWN_DELAY} 秒后关机）",
+                poweroff_command=SHUTDOWN_CMD,
+            )
+            if done_shutdown:
+                log("已执行关机")
+            else:
+                log("已取消自动关机，机器保持开机")
     finally:
         for c in pool[1:]:
             try:

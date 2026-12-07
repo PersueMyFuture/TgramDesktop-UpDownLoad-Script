@@ -60,6 +60,7 @@ CHAT = os.environ.get("TG_CHAT", "")
 TOPIC = env_int("TG_TOPIC", 0)
 DEST = os.environ.get("TG_DEST", "")
 DATA_DIR = os.environ.get("TG_TDLIB_DATA", os.path.join(APP_DIR, "tdlib_data"))
+TDLIB_LIB = os.environ.get("TG_TDLIB_LIB", "")
 STATE = os.environ.get("TG_STATE", os.path.join(APP_DIR, "download_state.jsonl"))
 API_ID = env_int("TG_API_ID", 0)
 API_HASH = os.environ.get("TG_API_HASH", "")
@@ -988,7 +989,7 @@ def poweroff():
 
 
 async def amain():
-    global CHAT, TOPIC, DEST, DATA_DIR, STATE, API_ID, API_HASH, PHONE, PASSWORD, CODE_FILE
+    global CHAT, TOPIC, DEST, DATA_DIR, TDLIB_LIB, STATE, API_ID, API_HASH, PHONE, PASSWORD, CODE_FILE
     global EXT_FILTER, MIN_SIZE, MAX_SIZE, SINCE, UNTIL, MIN_ID, MAX_ID, IDS, LIMIT
     global FLAT, SAVE_TEXT, TREE_EXPORT, MANIFEST_EXPORT, TREE_FILE, SHOW_IDS
     global SHUTDOWN, SHUTDOWN_DELAY, SHUTDOWN_CMD, RETRY, RETRY_WAIT, CONNECT_RETRIES, CONNECT_WAIT, PARALLEL
@@ -998,6 +999,7 @@ async def amain():
     ap.add_argument("--topic", type=int, default=TOPIC, help="论坛话题根消息 id；留空=主区")
     ap.add_argument("--dest", default=DEST, help="下载目录")
     ap.add_argument("--data-dir", default=DATA_DIR, help="TDLib 数据库目录（必须独占）")
+    ap.add_argument("--tdlib-lib", default=TDLIB_LIB, help="libtdjson 路径；留空=aiotdlib 自带")
     ap.add_argument("--state", default=STATE, help="断点续传状态 JSONL")
     ap.add_argument("--phone", default=PHONE, help="登录手机号（含区号）")
     ap.add_argument("--code-file", default=CODE_FILE, help="从文件读取登录验证码")
@@ -1030,6 +1032,7 @@ async def amain():
     if args.dest:
         DEST = args.dest
     DATA_DIR = args.data_dir
+    TDLIB_LIB = args.tdlib_lib.strip()
     STATE = args.state
     PHONE = args.phone
     CODE_FILE = args.code_file
@@ -1077,7 +1080,9 @@ async def amain():
     os.makedirs(os.path.dirname(os.path.abspath(STATE)) or ".", exist_ok=True)
     s = ClientSettings(
         api_id=API_ID, api_hash=API_HASH, phone_number=PHONE, password=PASSWORD,
-        files_directory=DATA_DIR, tdlib_verbosity=0, proxy_settings=build_proxy())
+        files_directory=DATA_DIR, tdlib_verbosity=0, proxy_settings=build_proxy(),
+        library_path=TDLIB_LIB or None)
+    log(f"TDLib 二进制: {TDLIB_LIB or 'aiotdlib 自带'}")
     c = TDClient(s)
     log("启动 TDLib ...")
     await c.start()

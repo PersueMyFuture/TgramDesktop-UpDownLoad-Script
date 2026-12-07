@@ -6,19 +6,35 @@
 - 想尝试 TDLib 的文件上传调度；
 - 在 TDLib 数据库里单独保存登录态，不依赖 Telethon session。
 
-它不是 uploader 的替代品：uploader 仍然零依赖、功能更全（目录树/清单自动上传、多连接并行）。TDLib 版本保留上传主链路：递归扫描、目录标记、目录标记自动置顶、断点续传、大文件分卷、同目录多文件并发、传完关机。
+它不是 uploader 的替代品：uploader 仍然零依赖、功能更全（目录树/清单自动上传、多连接并行）。TDLib 版本保留上传主链路：递归扫描、目录标记、目录标记自动置顶、断点续传、大文件分卷、同目录多文件并发、传完弹窗倒计时关机。
 
 ## 环境
 
 - Python 3.9+
 - Linux x86_64：aiotdlib 提供预编译 wheel；macOS / Windows / ARM 通常需要自行构建 TDLib
 - 需要联网安装 aiotdlib；仓库不自带 TDLib 二进制
+- 默认使用 aiotdlib wheel 自带的 libtdjson（TDLib 1.8.46）；也可以指向自己编译的 TDLib，不需要替换 wheel 文件
 
 安装：
 
     python3 -m venv .venv
     . .venv/bin/activate
     python3 -m pip install -r requirements.txt
+
+### 使用自编译 TDLib（可选）
+
+默认的 TDLib 1.8.46 来自 aiotdlib wheel。推荐自编译同版本 1.8.46，用 `TG_TDLIB_LIB` 或 `--tdlib-lib` 指定 `libtdjson.so`：
+
+    export TG_TDLIB_LIB="$HOME/tdlib_build/td146/tdlib146/lib/libtdjson.so"
+    ./run.sh --src /data/photos --chat -1001234567890 --topic 12345
+
+    # 或只给本次命令
+    ./run.sh --tdlib-lib "$HOME/tdlib_build/td146/tdlib146/lib/libtdjson.so" \
+      --src /data/photos --chat me
+
+完整构建步骤（官方页面、无 root 的 micromamba 工具链、CMake 参数、验证命令）见仓库根目录 [README.md 的“自编译 TDLib（可选）”](../README.md#自编译-tdlib可选)。启动日志会打印 `TDLib 二进制: ...`，可确认实际加载的是自编译库还是 wheel 自带库。
+
+**版本必须与 aiotdlib 0.27.6 匹配：TDLib 1.8.46（commit `d266c7c5fdd9d121ba951cf9885b6eb70d262063`）。** 本仓库已用自编译 1.8.46 完成真实上传/回读闭环。TDLib 1.8.71 与 aiotdlib 0.27.6 不兼容：`Message.message_thread_id` 被移除、`sendMessage` 改用 `topic_id`、新增 update 也无法解析，不要用于这两个工具。不要用新 TDLib 打开旧版本正在使用的 `tdlib_data/`；升级前先停进程并备份。
 
 如果加载 libtdjson 时报缺少 libc++.so.1 或 libunwind.so.1，按发行版安装运行库。Debian/Ubuntu 可试：
 
@@ -110,14 +126,15 @@
 | TG_STATE | --state | 断点续传状态文件 | 本目录/upload_state.jsonl |
 | TG_PART_DIR | --part-dir | 分卷临时目录 | 本目录/parts |
 | TG_TDLIB_DATA | --data-dir | TDLib 数据库目录 | 本目录/tdlib_data |
+| TG_TDLIB_LIB | --tdlib-lib | 自编译 libtdjson.so 路径；留空=aiotdlib 自带 1.8.46 | 空 |
 | TG_LIMIT | --limit | 单文件上限字节 | 1.9 GiB |
 | TG_PARALLEL | --parallel | 同一目录内并发上传文件数（1-16）；目录之间串行 | 1 |
 | TG_RETRY | — | 单次发送失败重试次数 | 5 |
 | TG_RETRY_WAIT | — | 重试基础等待秒数 | 10 |
 | TG_SKIP_HIDDEN | — | 1=跳过 . 开头的文件/目录 | 1 |
 | TG_PIN_MARKERS | --no-pin 取反 | 1=目录标记自动置顶，不取消旧置顶 | 1 |
-| TG_SHUTDOWN | --shutdown | 1=全部完成后关机 | 0 |
-| TG_SHUTDOWN_DELAY | — | 关机倒计时秒数 | 30 |
+| TG_SHUTDOWN | --shutdown | 1=全部完成后弹窗倒计时关机 | 0 |
+| TG_SHUTDOWN_DELAY | --shutdown-delay | 关机倒计时秒数；窗口内可取消 | 60 |
 | TG_SHUTDOWN_CMD | — | 关机命令 | systemctl poweroff |
 | TG_PROXY | — | MTProxy：host:port:secret[:sni] | 空=直连 |
 | TG_PROXY_HOST / PORT / SECRET / SNI | — | 拆分设置 MTProxy | 空 |
@@ -135,8 +152,9 @@
 2. 普通文件按原名、原字节发送；不转码、不压缩。
 3. 超过 TG_LIMIT 的文件流式切为 原名.part001、part002……，逐卷发送，临时卷发完即删。
 4. 每条成功记录追加到状态文件（file:相对路径、part:相对路径:序号、dir:目录），重跑自动跳过。
-5. --shutdown 时，只有全部文件完成才倒计时关机；--max-files 提前结束时不会关机。
-6. 不自动发目录树/清单；目录标记默认置顶，可用 --no-pin 关闭。需要目录树/清单请用 uploader/tg_upload.py。
+5. --shutdown 时，只有全部文件完成才弹出 60 秒倒计时窗口，倒计时结束才关机，窗口内可点「取消本次关机」；--shutdown-delay 可改秒数，--max-files 提前结束时不会关机。
+6. 没有图形会话或没有 zenity 时跳过自动关机（避免无法取消）；无人值守可用 TG_SHUTDOWN_DIALOG=0 恢复无窗口倒计时。
+7. 不自动发目录树/清单；目录标记默认置顶，可用 --no-pin 关闭。需要目录树/清单请用 uploader/tg_upload.py。
 
 ## 与 uploader/tg_upload.py 的关系
 
@@ -166,4 +184,4 @@
 ## 第三方组件
 
 - aiotdlib 0.27.6（MIT）及其依赖 pydantic、pydantic-settings、sortedcontainers、ujson。
-- TDLib 1.8.46（Boost Software License 1.0），由 aiotdlib 的预编译 wheel 提供。
+- TDLib 1.8.46（Boost Software License 1.0），由 aiotdlib 的预编译 wheel 提供；通过 `TG_TDLIB_LIB` 指向的自编译同版本 1.8.46 同为 Boost Software License 1.0。

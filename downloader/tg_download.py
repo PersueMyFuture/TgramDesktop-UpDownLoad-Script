@@ -104,7 +104,9 @@ PROXY_PORT = int(_cfg("TG_PROXY_PORT", "proxy_port", "0") or 0)
 PROXY_SECRET = _cfg("TG_PROXY_SECRET", "proxy_secret", "")
 PROXY_SNI = _cfg("TG_PROXY_SNI", "sni", "www.microsoft.com")
 SOCKS = _cfg("TG_SOCKS", "socks", "")
-CONNS = int(_cfg("TG_CONNS", "conns", "4") or 4)      # 大文件并行下载连接数
+PROXIES = _cfg("TG_PROXIES", "proxies", "")          # 多代理池：换行/分号分隔
+CONNS = int(_cfg("TG_CONNS", "conns", "4") or 4)      # 连接池大小（大文件分块/多文件并发共用）
+PARALLEL = int(_cfg("TG_PARALLEL", "parallel", "0") or 0)  # 多文件并发数；0=自动（有代理池时=代理数）
 PIECE = int(_cfg("TG_PIECE", "piece", str(1024 * 1024)))  # 并行分块大小
 BIG_THRESHOLD = int(_cfg("TG_BIG_THRESHOLD", "big_threshold", str(20 * 1024 * 1024)))
 PHONE = _cfg("TG_PHONE", "phone", "")
@@ -205,9 +207,12 @@ def setup_wizard():
         die("目标会话不能为空")
     topic = ask("话题 id（论坛话题根消息 id，留空=整个会话）", str(cur.get("topic", "")))
     dest = ask("下载目录", str(cur.get("dest", "")))
-    proxy_txt = ask("代理：粘贴 t.me/proxy 链接 / host:port:secret[:sni] / socks5://…（留空=直连）",
+    proxy_txt = ask("单代理：粘贴 t.me/proxy 链接 / host:port:secret[:sni] / socks5://…（留空=直连）",
                     str(cur.get("proxy", "")))
-    conns_s = ask("并行下载连接数（大文件，1=单线程）", str(cur.get("conns", CONNS)))
+    proxies_txt = ask("多代理池：每行或分号分隔一个代理，填了就忽略上面的单代理（留空=不用）",
+                      str(cur.get("proxies", "")))
+    conns_s = ask("连接池大小（大文件分块 / 多文件并发共用，1=单连接）", str(cur.get("conns", CONNS)))
+    parallel_s = ask("同时下载的文件数（1=顺序；留空=有代理池时等于代理数）", str(cur.get("parallel", PARALLEL) or ""))
     phone = ask("手机号（登录用，含区号）", str(cur.get("phone", PHONE)))
 
     updates = {"chat": chat, "topic": topic, "dest": dest, "phone": phone}
@@ -216,6 +221,11 @@ def setup_wizard():
     except ValueError:
         conns = CONNS
     updates["conns"] = conns
+    try:
+        updates["parallel"] = max(1, int(parallel_s)) if parallel_s else 0
+    except ValueError:
+        updates["parallel"] = 0
+    updates["proxies"] = proxies_txt
     if proxy_txt != str(cur.get("proxy", "")) or proxy_txt.startswith("socks"):
         got = proxy_from_input(proxy_txt)
         updates["proxy"] = got.get("proxy", "")
@@ -295,23 +305,61 @@ def marker_path(text):
 
 # ------------------------------ 登录 / 连接 ------------------------------
 
-def _client_kwargs():
-    kwargs = dict(connection_retries=2, timeout=60, request_retries=3, device_model="tg_download", system_version="Python")
-    proxy_desc = ""
+def _parse_proxy_entry(txt):
+    """解析单个代理：host:port:secret[:sni] / t.me/proxy 链接 / socks5://... / http://..."""
+    from urllib.parse import parse_qs, unquote, urlparse
+    s = (txt or "").strip()
+    if not s:
+        return None
+    if "proxy?server=" in s or s.startswith("tg://proxy"):
+        q = parse_qs(s.split("?", 1)[-1])
+        server = unquote(q.get("server", [""])[0])
+        port = q.get("port", [""])[0]
+        secret = q.get("secret", [""])[0]
+        if not (server and port and secret):
+            die(f"代理链接缺少 server/port/secret：{s[:80]}")
+        try:
+            port_i = int(port)
+        except ValueError:
+            die(f"代理端口不对：{port}")
+        sni = q.get("sni", [""])[0] or PROXY_SNI
+        return {"kind": "mtproxy", "host": server, "port": port_i, "secret": secret,
+                "sni": sni, "desc": f"MTProxy {server}:{port_i}"}
+    if s.startswith(("socks5://", "socks://", "http://", "https://")):
+        u = urlparse(s)
+        if not (u.hostname and u.port):
+            die(f"代理地址应为 scheme://[user:pass@]host:port：{s[:80]}")
+        kind = "http" if u.scheme in ("http", "https") else "socks5"
+        return {"kind": kind, "host": u.hostname, "port": int(u.port),
+                "username": unquote(u.username) if u.username else "",
+                "password": unquote(u.password) if u.password else "",
+                "desc": f"{kind.upper()} {u.hostname}:{u.port}"}
+    parts = s.split(":")
+    if len(parts) >= 3:
+        try:
+            port_i = int(parts[1])
+        except ValueError:
+            die(f"代理端口不对：{parts[1]}")
+        sni = parts[3] if len(parts) > 3 else PROXY_SNI
+        return {"kind": "mtproxy", "host": parts[0], "port": port_i, "secret": parts[2],
+                "sni": sni, "desc": f"MTProxy {parts[0]}:{port_i}"}
+    die(f"代理格式无法识别：{s[:80]}（支持 host:port:secret[:sni]、t.me/proxy 链接、socks5://、http://）")
+
+
+def _parse_proxies(raw):
+    return [_parse_proxy_entry(x) for x in re.split(r"[\n;]+", raw or "") if x.strip()]
+
+
+def _legacy_proxy_spec():
     if SOCKS:
         parts = SOCKS.split(":")
         if len(parts) < 2:
             die("TG_SOCKS 格式应为 host:port[:user:pass]")
-        try:
-            import python_socks  # noqa: F401
-        except ImportError:
-            die("使用 SOCKS5 需要 python-socks：pip install python-socks")
-        p = dict(proxy_type="socks5", addr=parts[0], port=int(parts[1]))
-        if len(parts) >= 4:
-            p.update(username=parts[2], password=parts[3])
-        kwargs["proxy"] = p
-        proxy_desc = f"（SOCKS5 {parts[0]}:{parts[1]}）"
-    elif PROXY or (PROXY_HOST and PROXY_PORT and PROXY_SECRET):
+        return {"kind": "socks5", "host": parts[0], "port": int(parts[1]),
+                "username": parts[2] if len(parts) >= 4 else "",
+                "password": parts[3] if len(parts) >= 4 else "",
+                "desc": f"SOCKS5 {parts[0]}:{parts[1]}"}
+    if PROXY or (PROXY_HOST and PROXY_PORT and PROXY_SECRET):
         if PROXY:
             parts = PROXY.split(":")
             if len(parts) < 3:
@@ -320,17 +368,52 @@ def _client_kwargs():
             sni = parts[3] if len(parts) > 3 else PROXY_SNI
         else:
             host, port, secret, sni = PROXY_HOST, PROXY_PORT, PROXY_SECRET, PROXY_SNI
+        return {"kind": "mtproxy", "host": host, "port": port, "secret": secret,
+                "sni": sni, "desc": f"MTProxy {host}:{port}"}
+    return None
+
+
+def _build_proxy_kwargs(spec):
+    if not spec:
+        return {}, ""
+    kind = spec["kind"]
+    if kind == "mtproxy":
         try:
             from faketls_conn import ConnectionTcpMTProxyFakeTLS
         except ImportError:
             die("使用了 MTProxy Fake-TLS，但缺少 faketls_conn.py / TelethonFakeTLS 依赖")
-        kwargs.update(connection=ConnectionTcpMTProxyFakeTLS, proxy=(host, port, secret, sni))
-        proxy_desc = f"（MTProxy {host}:{port}）"
+        return ({"connection": ConnectionTcpMTProxyFakeTLS,
+                 "proxy": (spec["host"], spec["port"], spec["secret"], spec["sni"])},
+                f"（{spec['desc']}）")
+    if kind in ("socks5", "http"):
+        if kind == "socks5":
+            try:
+                import python_socks  # noqa: F401
+            except ImportError:
+                die("使用 SOCKS5 需要 python-socks：pip install python-socks")
+        p = dict(proxy_type=kind, addr=spec["host"], port=spec["port"])
+        if spec.get("username"):
+            p.update(username=spec["username"], password=spec.get("password", ""))
+        return {"proxy": p}, f"（{spec['desc']}）"
+    die(f"未知代理类型：{kind}")
+
+
+def _client_kwargs(proxy_spec=None):
+    kwargs = dict(connection_retries=2, timeout=60, request_retries=3,
+                  device_model="tg_download", system_version="Python")
+    if proxy_spec is None:
+        if PROXIES:
+            specs = _parse_proxies(PROXIES)
+            proxy_spec = specs[0] if specs else _legacy_proxy_spec()
+        else:
+            proxy_spec = _legacy_proxy_spec()
+    pk, proxy_desc = _build_proxy_kwargs(proxy_spec)
+    kwargs.update(pk)
     return kwargs, proxy_desc
 
 
-def make_client(session_path):
-    kwargs, proxy_desc = _client_kwargs()
+def make_client(session_path, proxy_spec=None):
+    kwargs, proxy_desc = _client_kwargs(proxy_spec)
     os.makedirs(os.path.dirname(os.path.abspath(session_path)) or ".", exist_ok=True)
     return TelegramClient(session_path, API_ID, API_HASH, **kwargs), proxy_desc
 
@@ -382,12 +465,12 @@ async def manual_login(client):
         log(f"保存配置失败（不影响下载）：{e}")
 
 
-async def _connect_once(session_path, force=False):
+async def _connect_once(session_path, force=False, proxy_spec=None):
     if force:
         if os.path.exists(session_path + ".session"):
             os.replace(session_path + ".session", session_path + ".bak.session")
             log("旧 session 已备份为 *.bak.session")
-    client, proxy_desc = make_client(session_path)
+    client, proxy_desc = make_client(session_path, proxy_spec)
     try:
         await client.connect()
     except AuthKeyDuplicatedError:
@@ -395,7 +478,7 @@ async def _connect_once(session_path, force=False):
         if os.path.exists(session_path + ".session"):
             os.replace(session_path + ".session", session_path + ".bad.session")
         log("session 失效（AuthKeyDuplicated），已备份，转手动登录")
-        client, proxy_desc = make_client(session_path)
+        client, proxy_desc = make_client(session_path, proxy_spec)
         await client.connect()
     if not await client.is_user_authorized():
         await manual_login(client)
@@ -404,12 +487,12 @@ async def _connect_once(session_path, force=False):
     return client
 
 
-async def connect_or_login(session_path, force=False, retries=None):
+async def connect_or_login(session_path, force=False, retries=None, proxy_spec=None):
     retries = retries or CONNECT_RETRIES
     last = None
     for attempt in range(1, retries + 1):
         try:
-            return await _connect_once(session_path, force=force)
+            return await _connect_once(session_path, force=force, proxy_spec=proxy_spec)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as e:
@@ -547,6 +630,117 @@ class Progress:
         extra = f"  {secs:.1f}s  {human(size / secs) if secs else ''}/s" if secs else ""
         print(f"{mark} [{self.files_done}/{self.total_files}] {name}  {human(size)}{extra}", flush=True)
         self.last_draw = 0.0
+
+    def close(self):
+        global ACTIVE_PROG
+        self.clear_lines()
+        ACTIVE_PROG = None
+
+
+class ParallelProgress:
+    """多文件并发时的一行聚合进度：总文件/总字节/实时速度/ETA/活跃文件数。"""
+
+    def __init__(self, total_files, total_bytes, tty=None):
+        self.total_files = max(total_files, 1)
+        self.total_bytes = max(total_bytes, 1)
+        self.files_done = 0
+        self.bytes_done = 0
+        self.failed = 0
+        self.active = {}          # name -> [cur, total]
+        self.t0 = time.time()
+        self.speed = 0.0
+        self.last_t = self.t0
+        self.last_b = 0
+        self.last_draw = 0.0
+        self.tty = sys.stdout.isatty() if tty is None else tty
+        self._drawn = False
+        global ACTIVE_PROG
+        ACTIVE_PROG = self
+
+    def _width(self):
+        return shutil.get_terminal_size((100, 24)).columns
+
+    def _done_bytes(self):
+        return self.bytes_done + sum(v[0] for v in self.active.values())
+
+    def _suffix(self):
+        done = self._done_bytes()
+        el = max(time.time() - self.t0, 0.001)
+        sp = self.speed or done / el
+        left = max(self.total_bytes - done, 0)
+        return sp, (left / sp if sp > 0 else 0)
+
+    def _line(self):
+        done = self._done_bytes()
+        pct = min(done / self.total_bytes * 100, 100.0)
+        cols = self._width()
+        sp, eta = self._suffix()
+        head = f"[{self.files_done}/{self.total_files}] {pct:5.1f}%"
+        mid = f"{human(done)}/{human(self.total_bytes)}  {human(sp)}/s  剩余 {fmt_eta(eta)}  并发 {len(self.active)}"
+        bar_w = max(min(cols - len(head) - len(mid) - 8, 24), 8)
+        filled = int(bar_w * pct / 100)
+        bar = "█" * filled + "░" * (bar_w - filled)
+        return (f"{head} |{bar}| {mid}")[:cols]
+
+    def _draw(self):
+        if not self.tty:
+            return
+        sys.stdout.write("\r\033[K" + self._line())
+        sys.stdout.flush()
+        self._drawn = True
+
+    def clear_lines(self):
+        if self.tty and self._drawn:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self._drawn = False
+
+    def after_log(self):
+        if self.tty:
+            self._draw()
+
+    def file_start(self, name, size):
+        self.active[name] = [0, max(int(size or 0), 0)]
+        if self.tty:
+            self._draw()
+        self.last_draw = time.time()
+
+    def update(self, cur, tot, name=""):
+        if name:
+            self.active[name] = [cur, tot]
+        now = time.time()
+        if now - self.last_t >= 1.0:
+            done = self._done_bytes()
+            inst = max((done - self.last_b) / (now - self.last_t), 0.0)
+            self.speed = inst if self.speed <= 0 else self.speed * 0.7 + inst * 0.3
+            self.last_t, self.last_b = now, done
+        if self.tty:
+            if now - self.last_draw >= 0.2:
+                self._draw()
+                self.last_draw = now
+        elif now - self.last_draw >= 5.0:
+            print(self._line(), flush=True)
+            self.last_draw = now
+
+    def file_done(self, name, size, secs=None):
+        self.active.pop(name, None)
+        self.files_done += 1
+        self.bytes_done += size
+        self.clear_lines()
+        extra = f"  {secs:.1f}s  {human(size / secs) if secs else ''}/s" if secs else ""
+        print(f"✔ [{self.files_done}/{self.total_files}] {name}  {human(size)}{extra}", flush=True)
+        self.last_draw = 0.0
+        if self.tty:
+            self._draw()
+
+    def file_failed(self, name):
+        self.active.pop(name, None)
+        self.failed += 1
+        self.clear_lines()
+        print(f"✘ {name} 下载失败（下次重跑会重试）", flush=True)
+        self.last_draw = 0.0
+        if self.tty:
+            self._draw()
 
     def close(self):
         global ACTIVE_PROG
@@ -884,15 +1078,17 @@ def export_session_string(client):
     return ss.save()
 
 
-def make_client_from_session(session_str):
+def make_client_from_session(session_str, proxy_spec=None):
     from telethon.sessions import StringSession
-    kwargs, _ = _client_kwargs()
+    kwargs, _ = _client_kwargs(proxy_spec)
     return TelegramClient(StringSession(session_str), API_ID, API_HASH, **kwargs)
 
 
-async def open_pool(main, conns):
-    """在主连接之外再开 conns-1 条连接，用于并行分块下载。"""
-    if conns <= 1:
+async def open_pool(main, conns, proxy_specs=None):
+    """在主连接之外再开 conns-1 条连接；每条连接按代理池轮询绑定一个代理。"""
+    proxy_specs = proxy_specs or []
+    n = max(conns, len(proxy_specs) or 1)
+    if n <= 1:
         return [main]
     try:
         ss = export_session_string(main)
@@ -900,17 +1096,20 @@ async def open_pool(main, conns):
         log(f"无法导出 session，改用单连接：{type(e).__name__}: {e}")
         return [main]
     extra = []
-    for i in range(conns - 1):
+    pool_specs = [proxy_specs[0]["desc"] if proxy_specs else "默认"]
+    for i in range(n - 1):
+        spec = proxy_specs[(i + 1) % len(proxy_specs)] if proxy_specs else None
         try:
-            c = make_client_from_session(ss)
+            c = make_client_from_session(ss, proxy_spec=spec)
             await c.connect()
             if not await c.is_user_authorized():
                 raise RuntimeError("附加连接未授权")
             extra.append(c)
+            pool_specs.append(spec["desc"] if spec else "默认")
         except Exception as e:
             log(f"附加连接 {i + 2} 失败（将用现有 {len(extra) + 1} 条）：{type(e).__name__}: {str(e)[:80]}")
-            break
-    log(f"并行下载连接: {1 + len(extra)} 条")
+            continue
+    log(f"并发连接: {1 + len(extra)} 条（" + " | ".join(pool_specs) + "）")
     return [main] + extra
 
 
@@ -955,7 +1154,11 @@ async def download_parallel(clients, msg, path, prog, label):
                     data = res.bytes
                     if not data:
                         raise IOError("返回空数据")
-                    os.pwrite(fd, data, off)
+                    if len(data) != limit:
+                        raise IOError(f"分块长度不符：{len(data)}/{limit}（offset={off}）")
+                    n = os.pwrite(fd, data, off)
+                    if n != len(data):
+                        raise IOError(f"写入不完整：{n}/{len(data)}（offset={off}）")
                     async with lock:
                         done += len(data)
                         prog.update(done, size, label)
@@ -978,6 +1181,8 @@ async def download_parallel(clients, msg, path, prog, label):
                 raise r
         os.close(fd)
         fd = -1
+        if done != size:
+            raise IOError(f"数据不足：{done}/{size}")
         if os.path.getsize(tmp) != size:
             raise IOError(f"大小不符：{os.path.getsize(tmp)}/{size}")
         os.replace(tmp, path)
@@ -1084,6 +1289,61 @@ async def download_all(client, plan, dest, prog, clients=None):
     return skipped, failed
 
 
+async def download_all_parallel(clients, plan, dest, prog, parallel=4):
+    """多文件并发下载：每个活跃文件独占一条连接/代理；文本与已存在文件先顺序处理。"""
+    skipped = 0
+    failed = []
+    pending = []
+    for idx, (rel, msg, kind, size) in enumerate(plan, 1):
+        path = os.path.join(dest, rel)
+        if kind == "text":
+            if not os.path.exists(path):
+                await save_text(msg, path)
+            prog.file_done(rel, size or 0, None)
+            continue
+        target = unique_path(path, size, msg.id)
+        if target is None:
+            skipped += 1
+            prog.file_done(rel, size or 0, None)
+            continue
+        pending.append((idx, rel, msg, kind, size))
+    if not pending:
+        return skipped, failed
+
+    q = asyncio.Queue()
+    for item in pending:
+        q.put_nowait(item)
+
+    async def worker(cli):
+        nonlocal skipped
+        while True:
+            try:
+                idx, rel, msg, kind, size = q.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            path = os.path.join(dest, rel)
+            target = unique_path(path, size, msg.id)
+            if target is None:
+                skipped += 1
+                prog.file_done(rel, size or 0, None)
+                continue
+            prog.file_start(rel, size or 0)
+            t0 = time.time()
+            try:
+                got = await download_one(cli, msg, target, prog, rel, clients=None)
+            except Exception as e:
+                failed.append((rel, f"{type(e).__name__}: {e}"))
+                log(f"✘ {rel} 下载失败：{type(e).__name__}: {str(e)[:120]}")
+                prog.file_failed(rel)
+                continue
+            prog.file_done(rel, got, time.time() - t0)
+
+    n = min(max(1, parallel), len(clients))
+    log(f"多文件并发: {n} 个文件（{n} 条连接/代理）")
+    await asyncio.gather(*[worker(clients[i]) for i in range(n)])
+    return skipped, failed
+
+
 # ------------------------------ 主流程 ------------------------------
 
 def build_args():
@@ -1121,9 +1381,11 @@ def build_args():
     ap.add_argument("--shutdown", action="store_true", help="全部下载完成后自动关机（默认不关）")
     ap.add_argument("--login", action="store_true", help="强制重新登录（旧 session 备份为 *.bak.session）")
     ap.add_argument("--yes", "-y", action="store_true", help="跳过开始前确认")
-    ap.add_argument("--conns", type=int, help="大文件并行下载连接数（默认 4；1=单线程）")
-    ap.add_argument("--proxy", help="MTProxy：t.me/proxy 链接或 host:port:secret[:sni]")
-    ap.add_argument("--socks", help="SOCKS5：host:port[:user:pass] 或 socks5://user:pass@host:port")
+    ap.add_argument("--conns", type=int, default=None, help="连接池大小（默认 4；只给 --proxies 时=代理数；大文件分块/多文件并发共用）")
+    ap.add_argument("--parallel", type=int, default=None, help="多文件并发数（默认：有 --proxies 时=代理数，否则 1；1=顺序）")
+    ap.add_argument("--proxies", default=None, help="多代理池：换行/分号分隔，支持 host:port:secret[:sni]、t.me/proxy 链接、socks5://、http://")
+    ap.add_argument("--proxy", help="单代理 MTProxy：t.me/proxy 链接或 host:port:secret[:sni]")
+    ap.add_argument("--socks", help="单代理 SOCKS5：host:port[:user:pass] 或 socks5://user:pass@host:port")
     ap.add_argument("--setup", action="store_true", help="交互式配置向导：会话/目录/代理/手机号，保存到 config.json")
     ap.add_argument("--save", action="store_true", help="把本次参数保存到 config.json，下次自动使用")
     return ap.parse_args()
@@ -1132,7 +1394,7 @@ def build_args():
 async def amain():
     global CHAT, TOPIC, DEST, EXT_FILTER, MIN_SIZE, MAX_SIZE, SINCE, UNTIL, LIMIT, MIN_ID, MAX_ID, IDS
     global SAVE_TEXT, FLAT, ALL_TOPICS, TOPIC_DIRS, INVENTORY_FILE, SESSION, SHOW_IDS
-    global PROXY, SOCKS, CONNS, PHONE, TREE_EXPORT, MANIFEST_EXPORT, SHUTDOWN
+    global PROXY, SOCKS, PROXIES, CONNS, PARALLEL, PHONE, TREE_EXPORT, MANIFEST_EXPORT, SHUTDOWN
 
     args = build_args()
     if args.setup:
@@ -1183,22 +1445,43 @@ async def amain():
         MANIFEST_EXPORT = False
     if args.shutdown:
         SHUTDOWN = True
-    if args.conns is not None:
-        CONNS = max(1, args.conns)
+    if args.proxies is not None:
+        PROXIES = args.proxies
+    if args.proxies is not None and (args.proxy or args.socks):
+        die("--proxies 与 --proxy/--socks 不能同时使用（多代理请全部写进 --proxies）")
+    specs = _parse_proxies(PROXIES)
     if args.proxy:
         got = proxy_from_input(args.proxy)
         PROXY, SOCKS = got.get("proxy", ""), got.get("socks", "")
+        PROXIES, specs = "", []
     elif args.socks:
         SOCKS = proxy_from_input(args.socks).get("socks", "") if "://" in args.socks else args.socks
         PROXY = ""
+        PROXIES, specs = "", []
+    if args.conns is not None:
+        CONNS = max(1, args.conns)
+    elif specs:
+        CONNS = max(1, len(specs))
+    else:
+        CONNS = max(1, CONNS)
+    if args.parallel is not None:
+        PARALLEL = max(1, args.parallel)
+    elif PARALLEL <= 0:
+        PARALLEL = len(specs) if specs else 1
+    if PARALLEL > CONNS:
+        CONNS = PARALLEL
+    if specs:
+        log(f"代理池: {len(specs)} 个（" + " | ".join(s["desc"] for s in specs) + "）")
     if args.save:
         cfg = {"chat": chat, "topic": topic, "dest": DEST, "phone": PHONE,
-               "conns": CONNS, "proxy": PROXY, "socks": SOCKS}
+               "conns": CONNS, "parallel": PARALLEL, "proxies": PROXIES,
+               "proxy": PROXY, "socks": SOCKS}
         save_config(cfg)
         log(f"配置已保存: {CONFIG_PATH}")
 
     log(f"目标会话: {chat}" + (f"  话题: {topic}" if topic else "") + f"  下载到: {os.path.abspath(DEST)}")
-    client = await connect_or_login(SESSION, force=args.login)
+    client = await connect_or_login(SESSION, force=args.login,
+                                    proxy_spec=specs[0] if specs else None)
     try:
         ent = await resolve_entity(client, chat)
         title = getattr(ent, "title", None) or getattr(ent, "username", None) or chat
@@ -1226,11 +1509,15 @@ async def amain():
             if ans not in ("yes", "y", "是"):
                 log("已取消")
                 return
-        prog = Progress(len(plan), total)
+        prog = ParallelProgress(len(plan), total) if PARALLEL > 1 else Progress(len(plan), total)
         t0 = time.time()
-        clients = await open_pool(client, CONNS) if total >= BIG_THRESHOLD else [client]
+        need_pool = total >= BIG_THRESHOLD or PARALLEL > 1 or len(specs) > 1
+        clients = await open_pool(client, CONNS, specs) if need_pool else [client]
         try:
-            skipped, failed = await download_all(client, plan, DEST, prog, clients)
+            if PARALLEL > 1:
+                skipped, failed = await download_all_parallel(clients, plan, DEST, prog, parallel=PARALLEL)
+            else:
+                skipped, failed = await download_all(client, plan, DEST, prog, clients)
         finally:
             prog.close()
             for extra in clients[1:]:

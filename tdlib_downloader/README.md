@@ -15,12 +15,28 @@
 - Python 3.9+
 - Linux x86_64：aiotdlib 提供预编译 wheel；macOS / Windows / ARM 通常需要自行构建 TDLib
 - 需要联网安装 aiotdlib；仓库不自带 TDLib 二进制
+- 默认使用 aiotdlib wheel 自带的 libtdjson（TDLib 1.8.46）；也可以指向自己编译的 TDLib，不需要替换 wheel 文件
 
 安装：
 
     python3 -m venv .venv
     . .venv/bin/activate
     python3 -m pip install -r requirements.txt
+
+### 使用自编译 TDLib（可选）
+
+默认的 TDLib 1.8.46 来自 aiotdlib wheel。推荐自编译同版本 1.8.46，用 `TG_TDLIB_LIB` 或 `--tdlib-lib` 指定 `libtdjson.so`：
+
+    export TG_TDLIB_LIB="$HOME/tdlib_build/td146/tdlib146/lib/libtdjson.so"
+    ./run.sh --chat -1001234567890 --topic 12345 --dest ./downloads
+
+    # 或只给本次命令
+    ./run.sh --tdlib-lib "$HOME/tdlib_build/td146/tdlib146/lib/libtdjson.so" \
+      --chat me --dest ./saved
+
+完整构建步骤（官方页面、无 root 的 micromamba 工具链、CMake 参数、验证命令）见仓库根目录 [README.md 的“自编译 TDLib（可选）”](../README.md#自编译-tdlib可选)。启动日志会打印 `TDLib 二进制: ...`，可确认实际加载的是自编译库还是 wheel 自带库。
+
+**版本必须与 aiotdlib 0.27.6 匹配：TDLib 1.8.46（commit `d266c7c5fdd9d121ba951cf9885b6eb70d262063`）。** 本仓库已用自编译 1.8.46 完成真实下载/回读闭环。TDLib 1.8.71 与 aiotdlib 0.27.6 不兼容：`Message.message_thread_id` 被移除、`sendMessage` 改用 `topic_id`、新增 update 也无法解析，不要用于这两个工具。不要用新 TDLib 打开旧版本正在使用的 `tdlib_data/`；升级前先停进程并备份。
 
 如果加载 libtdjson 时报缺少 libc++.so.1 或 libunwind.so.1，按发行版安装运行库。Debian/Ubuntu 可试：
 
@@ -112,6 +128,7 @@ TDLib 返回的 Message.id 也是左移 20 位后的值。为了让 --ids / --mi
 | TG_TOPIC | --topic | 论坛话题根消息 id；留空=主区 | 0 |
 | TG_DEST | --dest | 下载目录 | 无 |
 | TG_TDLIB_DATA | --data-dir | TDLib 数据库目录（必须独占） | 本目录/tdlib_data |
+| TG_TDLIB_LIB | --tdlib-lib | 自编译 libtdjson.so 路径；留空=aiotdlib 自带 1.8.46 | 空 |
 | TG_STATE | --state | 断点续传状态 JSONL | 本目录/download_state.jsonl |
 | TG_API_ID | — | Telegram api_id（必填） | 无 |
 | TG_API_HASH | — | Telegram api_hash（必填） | 无 |
@@ -189,4 +206,4 @@ TDLib 返回的 Message.id 也是左移 20 位后的值。为了让 --ids / --mi
 ## 第三方组件
 
 - aiotdlib 0.27.6（MIT）及其依赖 pydantic、pydantic-settings、sortedcontainers、ujson。
-- TDLib 1.8.46（Boost Software License 1.0），由 aiotdlib 的预编译 wheel 提供。
+- TDLib 1.8.46（Boost Software License 1.0），由 aiotdlib 的预编译 wheel 提供；通过 `TG_TDLIB_LIB` 指向的自编译同版本 1.8.46 同为 Boost Software License 1.0。
