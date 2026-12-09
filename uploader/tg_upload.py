@@ -84,6 +84,7 @@ DIR_MARKER = "📁 {path}"                        # 每个目录前的分隔消�
 PART_FMT = "{name}.part{n:03d}"
 CONNS = int(os.environ.get("TG_CONNS", "6"))     # 连接池大小（分块并行/多文件并发共用）
 PARALLEL = int(os.environ.get("TG_PARALLEL", "0") or 0)  # 多文件并发数；0=自动（有代理池时=代理数，否则 1）
+ALBUM_SIZE = int(os.environ.get("TG_ALBUM", "10") or 0)  # 同目录文件组（相册）每组的文件数；0/1=关闭，2-10=启用
 BIG_THRESHOLD = int(os.environ.get("TG_BIG_THRESHOLD", str(1 * 1024 * 1024)))  # 超过该大小走分块并行（默认 1MB）
 CHUNK = 512 * 1024                               # 分块大小
 # =========================================================================================
@@ -1052,14 +1053,74 @@ async def upload_all_parallel(clients, ent, src, groups, total_bytes, state_path
                                     "size": size, "parts": 1})
             if not pending:
                 continue
+            if ALBUM_SIZE >= 2:
+                merged = []
+                cur = []
+                for item in pending:
+                    if item["parts"] == 1:
+                        cur.append(item)
+                        if len(cur) >= ALBUM_SIZE:
+                            merged.append({"album": cur})
+                            cur = []
+                    else:
+                        if cur:
+                            merged.append({"album": cur})
+                            cur = []
+                        merged.append(item)
+                if cur:
+                    merged.append({"album": cur})
+                pending = []
+                for item in merged:
+                    if "album" in item and len(item["album"]) == 1:
+                        pending.append(item["album"][0])
+                    else:
+                        pending.append(item)
             workers = max(1, min(parallel, len(clients)))
             queue = asyncio.Queue()
             for c in clients[:workers]:
                 queue.put_nowait(c)
 
+            async def one_album(item, cli):
+                """Send one folder batch as a single Telegram media album."""
+                items = item["album"]
+                for it in items:
+                    prog.file_start(it["relpath"], it["size"])
+                ft0 = time.time()
+                try:
+                    msgs = await cli.send_file(
+                        ent, [it["path"] for it in items],
+                        force_document=FORCE_DOCUMENT, reply_to=TOPIC_ID)
+                    if not isinstance(msgs, (list, tuple)):
+                        msgs = [msgs]
+                    if len(msgs) != len(items):
+                        raise RuntimeError(f"相册返回 {len(msgs)} 条，期望 {len(items)} 条")
+                    async with state_lock:
+                        for it, msg in zip(items, msgs):
+                            save_state(sf, key="file:" + it["relpath"], id=msg.id,
+                                       ts=time.time(), kind="file", path=it["relpath"],
+                                       size=it["size"], album=len(items))
+                            done["file:" + it["relpath"]] = {"key": "file:" + it["relpath"]}
+                            log(f"{it['relpath']} {human(it['size'])}  mid={msg.id}")
+                    for it in items:
+                        prog.file_done(it["relpath"], it["size"], time.time() - ft0)
+                except Exception:
+                    for it in items:
+                        prog.file_failed(it["relpath"])
+                    raise
+
             async def one(item):
                 nonlocal parts_sent, failed
                 cli = await queue.get()
+                if "album" in item:
+                    try:
+                        await one_album(item, cli)
+                    except Exception as e:
+                        failed += 1
+                        label = item["album"][0]["relpath"]
+                        log(f"✘ {label} 等 {len(item['album'])} 个文件组上传失败：{type(e).__name__}: {str(e)[:120]}")
+                    finally:
+                        queue.put_nowait(cli)
+                    return
                 relpath = item["relpath"]
                 prog.file_start(relpath, item["size"])
                 ft0 = time.time()
@@ -1140,6 +1201,8 @@ def parse_args():
     ap.add_argument("--limit", type=int, default=LIMIT, help="单文件上限字节数，超出分卷（默认 1.9GiB）")
     ap.add_argument("--conns", type=int, default=None, help="连接池大小（默认 6；只给 --proxies 时=代理数；多文件并发/大文件分块共用）")
     ap.add_argument("--parallel", type=int, default=None, help="多文件并发数（默认：有 --proxies 时=代理数，否则 1；1=顺序上传）")
+    ap.add_argument("--album-size", type=int, default=ALBUM_SIZE,
+                    help="同目录文件组（相册）每组文件数：2-10 启用，0/1 关闭（默认 10）")
     ap.add_argument("--proxies", default=None, help="多代理池：换行/分号分隔，支持 host:port:secret[:sni]、t.me/proxy 链接、socks5://、http://")
     ap.add_argument("--as-media", action="store_true", help="允许 Telegram 转码/压缩（默认按原文件发送）")
     ap.add_argument("--resume", action="store_true", help="从上传记录续传（默认行为）")
@@ -1153,8 +1216,11 @@ def parse_args():
 
 
 async def amain():
-    global TOPIC_ID, LIMIT, FORCE_DOCUMENT, CONNS, PARALLEL, PROXIES, TREE_UPLOAD, MANIFEST_UPLOAD, PIN_MARKERS, SHUTDOWN, SHUTDOWN_DELAY
+    global TOPIC_ID, LIMIT, FORCE_DOCUMENT, CONNS, PARALLEL, PROXIES, TREE_UPLOAD, MANIFEST_UPLOAD, PIN_MARKERS, SHUTDOWN, SHUTDOWN_DELAY, ALBUM_SIZE
     args = parse_args()
+    if args.album_size and args.album_size not in (0, 1) and not 2 <= args.album_size <= 10:
+        die("--album-size 必须是 0/1（关闭）或 2-10（Telegram 单相册上限）")
+    ALBUM_SIZE = 0 if args.album_size in (0, 1) else int(args.album_size)
     if args.proxies is not None:
         PROXIES = args.proxies
     specs = _parse_proxies(PROXIES)
@@ -1218,9 +1284,9 @@ async def amain():
         ent = await client.get_entity(chat)
         title = getattr(ent, "title", None) or getattr(ent, "username", None) or chat
         log(f"目标会话: {title}（id={ent.id}）")
-        if PARALLEL > 1:
+        if PARALLEL > 1 or ALBUM_SIZE >= 2:
             await upload_all_parallel(pool, ent, src, groups, total_bytes, STATE_FILE,
-                                      yes=args.yes, parallel=PARALLEL)
+                                      yes=args.yes, parallel=max(PARALLEL, 1))
         else:
             await upload_all(pool, ent, src, groups, total_bytes, STATE_FILE, yes=args.yes)
         if SHUTDOWN:

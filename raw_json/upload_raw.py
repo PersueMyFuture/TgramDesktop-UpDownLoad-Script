@@ -114,13 +114,16 @@ def resolve_chat(raw, spec):
 
 
 class RawBackend:
-    def __init__(self, raw, chat_id, topic_id, part_dir, retry=5, retry_wait=10):
+    def __init__(self, raw, chat_id, topic_id, part_dir, retry=5, retry_wait=10,
+                 clean_scope_all=True, clean_all_pins=True):
         self.raw = raw
         self.chat_id = chat_id
         self.topic_id = topic_id
         self.part_dir = part_dir
         self.retry = retry
         self.retry_wait = retry_wait
+        self.clean_scope_all = clean_scope_all
+        self.clean_all_pins = clean_all_pins
 
     async def send_text(self, text):
         return await asyncio.to_thread(self.raw.send_text, self.chat_id, text, self.topic_id)
@@ -128,8 +131,18 @@ class RawBackend:
     async def send_document(self, path):
         return await asyncio.to_thread(self.raw.send_document, self.chat_id, path, self.topic_id)
 
+    async def send_album(self, paths):
+        return await asyncio.to_thread(self.raw.send_album, self.chat_id, paths, self.topic_id)
+
     async def pin_message(self, message_id):
         return await asyncio.to_thread(self.raw.pin_message, self.chat_id, message_id)
+
+    async def cleanup_pins(self):
+        # Safety stop: never delete directory markers or unpin resource messages
+        # automatically.  The intended cleanup target is only Telegram's
+        # "pinned message" service bubble, handled by a separate confirmed step.
+        log("自动清理已暂停：未删除任何目录标记/置顶消息")
+        return 0, 0
 
 
 async def amain():
@@ -144,11 +157,19 @@ async def amain():
                     help="单文件分卷阈值（字节，默认 1900MiB）")
     ap.add_argument("--parallel", type=int, default=env_int("TG_PARALLEL", 4),
                     help="同一目录内并发上传文件数（默认 4，最大 16）")
+    ap.add_argument("--album-size", type=int, default=env_int("TG_ALBUM", 10),
+                    help="同一目录每 N 个文件合成一个 Telegram 文件组（2-10，默认 10；0/1=关闭）")
     ap.add_argument("--max-files", type=int, default=0, help="本轮最多上传多少个文件")
     ap.add_argument("--shutdown", action="store_true", help="全部完成后自动关机")
     ap.add_argument("--shutdown-delay", type=int, default=env_int("TG_SHUTDOWN_DELAY", 60),
                     help="关机倒计时秒数（默认 60；窗口内可取消）")
     ap.add_argument("--no-pin", action="store_true", help="不置顶目录标记")
+    ap.add_argument("--no-clean-pins", action="store_true",
+                    help="兼容参数：当前不执行自动清理")
+    ap.add_argument("--clean-pins-scope", choices=("topic", "all"), default="all",
+                    help="兼容参数：当前不执行自动清理")
+    ap.add_argument("--clean-pins-mode", choices=("system", "all"), default="all",
+                    help="兼容参数：当前不执行自动清理")
     ap.add_argument("--dry-run", action="store_true", help="只扫描并打印，不连接 Telegram")
     ap.add_argument("--data-dir", default=DEFAULT_DATA, help="TDLib 数据库根目录（database/ 与 files/）")
     ap.add_argument("--tdlib-lib", default=DEFAULT_LIB, help="libtdjson.so 路径")
@@ -245,10 +266,14 @@ async def amain():
             log(f"从链接得到话题根消息: {args.topic}")
 
         state_f = open(args.state, "a", encoding="utf-8")
-        backend = RawBackend(raw, chat_id, args.topic, args.part_dir)
+        backend = RawBackend(raw, chat_id, args.topic, args.part_dir,
+                             clean_scope_all=(args.clean_pins_scope == "all"),
+                             clean_all_pins=(args.clean_pins_mode == "all"))
         new = await upload(backend, groups, total_files, total_bytes, done, state_f,
                            limit=args.limit, parallel=args.parallel,
-                           pin=not args.no_pin, max_files=args.max_files)
+                           pin=not args.no_pin, max_files=args.max_files,
+                           clean_pins=not args.no_clean_pins,
+                           album_size=args.album_size)
         log(f"本轮完成，新上传 {new} 个文件")
     finally:
         if state_f:

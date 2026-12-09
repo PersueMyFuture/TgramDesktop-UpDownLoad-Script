@@ -265,25 +265,62 @@ class RawTDClient:
         })
         return self._wait_send(msg["id"], timeout)["id"]
 
-    def send_document(self, chat_id, path, topic_id=0, timeout=7200):
+    @staticmethod
+    def _document_content(path, caption=None):
+        return {
+            "@type": "inputMessageDocument",
+            "document": {
+                "@type": "inputDocument",
+                "document": {"@type": "inputFileLocal", "path": path},
+                "thumbnail": None,
+                "disable_content_type_detection": True,
+            },
+            "caption": ({"@type": "formattedText", "text": caption, "entities": []}
+                        if caption else None),
+        }
+
+    def send_document(self, chat_id, path, topic_id=0, timeout=7200, caption=None):
         msg = self.request("sendMessage", {
             "chat_id": int(chat_id),
             "topic_id": self._topic(topic_id),
             "reply_to": None,
             "options": None,
             "reply_markup": None,
-            "input_message_content": {
-                "@type": "inputMessageDocument",
-                "document": {
-                    "@type": "inputDocument",
-                    "document": {"@type": "inputFileLocal", "path": path},
-                    "thumbnail": None,
-                    "disable_content_type_detection": True,
-                },
-                "caption": None,
-            },
+            "input_message_content": self._document_content(path, caption),
         })
         return self._wait_send(msg["id"], timeout)["id"]
+
+    def send_album(self, chat_id, paths, topic_id=0, timeout=7200, captions=None):
+        """Send 2-10 documents as one Telegram media album.
+
+        Each item stays a document: original filename/bytes, no recompression.
+        Albums are sent atomically by Telegram; the returned ids are the real
+        message ids after every item finished sending.
+        """
+        paths = list(paths)
+        if not 2 <= len(paths) <= 10:
+            raise ValueError("send_album requires 2-10 paths")
+        if captions is None:
+            captions = [None] * len(paths)
+        if len(captions) != len(paths):
+            raise ValueError("captions length mismatch")
+        resp = self.request("sendMessageAlbum", {
+            "chat_id": int(chat_id),
+            "topic_id": self._topic(topic_id),
+            "reply_to": None,
+            "options": None,
+            "input_message_contents": [
+                self._document_content(p, c) for p, c in zip(paths, captions)
+            ],
+        }, timeout=timeout)
+        messages = resp.get("messages") or []
+        if len(messages) != len(paths):
+            raise RuntimeError(
+                f"sendMessageAlbum returned {len(messages)} messages for {len(paths)} files")
+        done = []
+        for msg in messages:
+            done.append(self._wait_send(msg["id"], timeout))
+        return [int(m["id"]) for m in done]
 
     def pin_message(self, chat_id, message_id):
         return self.request("pinChatMessage", {
@@ -292,6 +329,157 @@ class RawTDClient:
             "disable_notification": True,
             "only_for_self": False,
         })
+
+    def unpin_message(self, chat_id, message_id):
+        return self.request("unpinChatMessage", {
+            "chat_id": int(chat_id),
+            "message_id": int(message_id),
+        })
+
+    def unpin_all_topic_messages(self, chat_id, topic_id):
+        """Remove every pinned message in one forum topic (single API call)."""
+        return self.request("unpinAllForumTopicMessages", {
+            "chat_id": int(chat_id),
+            "forum_topic_id": int(topic_id),
+        }, timeout=120)
+
+    @staticmethod
+    def is_folder_marker(message):
+        content = message.get("content") or {}
+        if content.get("@type") != "messageText":
+            return False
+        text = (content.get("text") or {}).get("text") or ""
+        return text.startswith("📁 ")
+
+    @classmethod
+    def is_system_pin(cls, message, topic_name=""):
+        """True for pins created by the uploader, not curated resource pins."""
+        content = message.get("content") or {}
+        typ = content.get("@type")
+        if typ == "messageText":
+            text = (content.get("text") or {}).get("text") or ""
+            if text.startswith("📁"):
+                return True
+            low = text.lower()
+            # Join/split instructions: copy /b v.mp4.part001..., cat v.mp4.part* ...
+            if ".part" in low and ("copy /b" in low or "cat " in low or "/media/" in low):
+                return True
+            if text.startswith("/media/") and ("part" in low or "copy" in low):
+                return True
+            # Legacy uploader markers: bare relative paths such as "Akt合集\\EX".
+            if "://" not in text and " " not in text and ("\\" in text or "/" in text):
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                if lines and all(("\\" in ln or "/" in ln) and ":" not in ln for ln in lines):
+                    return True
+            return False
+        if typ == "messageDocument":
+            name = ((content.get("document") or {}).get("file_name") or "")
+            low = name.lower()
+            if low.endswith(".md"):
+                if "目录树" in name or (topic_name and name.startswith(topic_name)):
+                    return True
+        return False
+
+    def list_forum_topics(self, chat_id, limit=200):
+        """Return [(forum_topic_id, name), ...] for a forum chat."""
+        res = self.request("getForumTopics", {
+            "chat_id": int(chat_id),
+            "query": "",
+            "offset_date": 0,
+            "offset_message_id": 0,
+            "offset_forum_topic_id": 0,
+            "limit": int(limit),
+        }, timeout=120)
+        out = []
+        for t in res.get("topics") or []:
+            info = t.get("info") or {}
+            tid = info.get("forum_topic_id")
+            if tid:
+                out.append((int(tid), info.get("name") or ""))
+        return out
+
+    def search_pinned(self, chat_id, topic_id=0, limit=100):
+        """Return every pinned message in a chat/topic (paginated)."""
+        out, seen, last = [], set(), 0
+        while True:
+            params = {
+                "chat_id": int(chat_id),
+                "query": "",
+                "sender_id": None,
+                "from_message_id": last,
+                "offset": 0,
+                "limit": limit,
+                "filter": {"@type": "searchMessagesFilterPinned"},
+            }
+            if topic_id:
+                params["topic_id"] = {"@type": "messageTopicForum",
+                                      "forum_topic_id": int(topic_id)}
+            res = self.request("searchChatMessages", params, timeout=120)
+            messages = res.get("messages") or []
+            fresh = [m for m in messages if m.get("id") not in seen]
+            if not fresh:
+                break
+            for m in fresh:
+                seen.add(m.get("id"))
+                out.append(m)
+            last = messages[-1]["id"]
+            if len(messages) < limit:
+                break
+        return out
+
+    def cleanup_system_pins(self, chat_id, topic_id=0, all_topics=False,
+                            all_pins_in_topic=False, delay=0.05, log=print):
+        """Unpin uploader system prompts.
+
+        Scans the target topic, or every forum topic with all_topics=True.
+        System prompts are 📁 markers, tree *.md documents and split/join
+        instructions.  For the target topic, all_pins_in_topic=True also
+        removes curated pins; topic 1 (General) is never cleared wholesale.
+        """
+        targets = []
+        if all_topics:
+            try:
+                targets = self.list_forum_topics(chat_id)
+            except Exception as e:
+                log(f"枚举话题失败({type(e).__name__}: {str(e)[:160]})，只清理当前话题")
+            if topic_id and all(t[0] != int(topic_id) for t in targets):
+                targets.append((int(topic_id), ""))
+        if not targets:
+            targets = [(int(topic_id), "")]
+
+        removed = 0
+        total = 0
+        for tid, name in targets:
+            pinned = self.search_pinned(chat_id, tid)
+            if not pinned:
+                continue
+            if all_pins_in_topic and tid and tid == int(topic_id) and tid != 1:
+                victims = list(pinned)
+            else:
+                victims = [m for m in pinned if self.is_system_pin(m, name)]
+            total += len(victims)
+            if not victims:
+                log(f"话题 {tid} 置顶 {len(pinned)} 条，无系统提示，保留")
+                continue
+            if len(victims) == len(pinned) and tid and tid != 1:
+                try:
+                    self.unpin_all_topic_messages(chat_id, tid)
+                    removed += len(victims)
+                    log(f"已整批取消置顶: 话题 {tid} {len(victims)} 条")
+                    continue
+                except Exception as e:
+                    log(f"整批取消置顶失败 话题 {tid}({type(e).__name__}: {str(e)[:160]})，改为逐条")
+            for m in victims:
+                mid = m["id"]
+                try:
+                    self.unpin_message(chat_id, mid)
+                    removed += 1
+                    log(f"已取消置顶: 话题 {tid} {mid}")
+                except Exception as e:
+                    log(f"取消置顶失败 话题 {tid} {mid}: {type(e).__name__}: {str(e)[:160]}")
+                if delay:
+                    time.sleep(delay)
+        return removed, total
 
     # ---- download-side helpers -------------------------------------------------
     def get_me(self):

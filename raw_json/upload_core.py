@@ -135,29 +135,58 @@ class UploadStats:
         log(f"[开始 {self.started}/{self.total_files}] {relpath} ({human(size)}) | 并发 {self.active}")
         return time.time()
 
-    def finish(self, relpath, size, start_ts):
-        file_dt = max(0.001, time.time() - start_ts)
-        file_speed = size / file_dt
-        self.active = max(0, self.active - 1)
-        self.new_files += 1
+    def _record(self, start_ts, size, count):
+        elapsed = max(0.001, time.time() - start_ts)
+        speed = size / elapsed
+        self.active = max(0, self.active - count)
+        self.new_files += count
         self.new_bytes += size
         self.remaining = max(0, self.remaining - size)
-        if file_dt >= 0.5:
+        if elapsed >= 0.5:
             self.recent.append((start_ts, time.time(), size))
         events = list(self.recent)
         if len(events) > 1:
             span = max(e for _, e, _ in events) - min(s for s, _, _ in events)
             recent_speed = sum(sz for _, _, sz in events) / max(0.001, span)
         elif events:
-            recent_speed = file_speed
+            recent_speed = speed
         else:
-            recent_speed = file_speed if file_dt >= 0.5 else (self.new_bytes / max(0.001, time.time() - self.t0))
+            recent_speed = speed if elapsed >= 0.5 else (self.new_bytes / max(0.001, time.time() - self.t0))
         avg_speed = self.new_bytes / max(0.001, time.time() - self.t0)
         eta = self.remaining / recent_speed if recent_speed > 0 else 0
-        file_speed_text = "秒传" if file_dt < 0.5 else f"{human(file_speed)}/s"
-        log(f"  ✔ 已传 {self.new_files} 个新文件 | 单文件 {file_speed_text} ({human(size)} / {file_dt:.1f}s) "
+        speed_text = "秒传" if elapsed < 0.5 else f"{human(speed)}/s"
+        self.last_speed_text = speed_text
+        self.last_elapsed = elapsed
+        self.last_recent_speed = recent_speed
+        self.last_avg_speed = avg_speed
+        self.last_eta = eta
+        return elapsed, speed, recent_speed, avg_speed, eta
+
+    def finish(self, relpath, size, start_ts):
+        file_dt, file_speed, recent_speed, avg_speed, eta = self._record(start_ts, size, 1)
+        speed_text = "秒传" if file_dt < 0.5 else f"{human(file_speed)}/s"
+        log(f"  ✔ 已传 {self.new_files} 个新文件 | 单文件 {speed_text} ({human(size)} / {file_dt:.1f}s) "
             f"| 本轮总平均 {human(avg_speed)}/s | 剩余 {human(self.remaining)} | ETA {fmt_eta(eta)}"
             f"（按近期 {human(recent_speed)}/s） | 并发 {self.active}")
+        if self.max_files and self.new_files >= self.max_files and not self.max_reached:
+            self.max_reached = True
+            self.stop_event.set()
+            log(f"达到 --max-files={self.max_files}，停止")
+
+    def start_many(self, relpath, items):
+        total = sum(size for _, size in items)
+        self.started += len(items)
+        self.active += len(items)
+        log(f"[开始 {self.started}/{self.total_files}] 文件组 {relpath} "
+            f"({len(items)} 个, {human(total)}) | 并发 {self.active}")
+        return time.time()
+
+    def finish_many(self, relpath, items, start_ts):
+        total = sum(size for _, size in items)
+        elapsed, speed, recent_speed, avg_speed, eta = self._record(start_ts, total, len(items))
+        log(f"  ✔ 文件组 {len(items)} 个 | 单组 {human(total)} / {elapsed:.1f}s "
+            f"| 本轮总平均 {human(avg_speed)}/s | 剩余 {human(self.remaining)} | ETA {fmt_eta(eta)}"
+            f"（按近期 {human(recent_speed)}/s） | 并发 {self.active} | {relpath}")
         if self.max_files and self.new_files >= self.max_files and not self.max_reached:
             self.max_reached = True
             self.stop_event.set()
@@ -227,8 +256,49 @@ async def upload_file(backend, rel, directory, filename, stats, limit):
     stats.finish(relpath, size, start_ts)
 
 
+async def upload_album(backend, rel, directory, filenames, stats, limit):
+    """Send one folder batch as one Telegram media album (2-10 documents)."""
+    items = []
+    for filename in filenames:
+        relpath = os.path.join(rel, filename) if rel else filename
+        fkey = "file:" + relpath
+        if fkey in stats.done or stats.stop_event.is_set():
+            continue
+        path = os.path.join(directory, filename)
+        size = os.path.getsize(path)
+        if size > limit:
+            raise ValueError(f"album item too large: {relpath}")
+        items.append((filename, path, size, relpath))
+    if not items:
+        return
+    send_album = getattr(backend, "send_album", None)
+    if send_album is None or len(items) == 1:
+        for filename, path, size, relpath in items:
+            await upload_file(backend, rel, directory, filename, stats, limit)
+        return
+    start_ts = stats.start_many(rel or ".", [(rp, size) for _, _, size, rp in items])
+    try:
+        ids = await retry_send(
+            f"文件组 {rel or '.'} ({len(items)} 个)",
+            lambda: send_album([path for _, path, _, _ in items]),
+            backend.retry, backend.retry_wait,
+        )
+        if ids is None or len(ids) != len(items):
+            raise RuntimeError(
+                f"相册返回消息数 {0 if ids is None else len(ids)} != 文件数 {len(items)}")
+        for (filename, path, size, relpath), mid in zip(items, ids):
+            save_state(stats.state_f, key="file:" + relpath, kind="file", path=relpath,
+                       size=size, id=mid, album=len(items), ts=time.time())
+            stats.done["file:" + relpath] = True
+    except BaseException:
+        stats.active = max(0, stats.active - len(items))
+        log(f"  ✘ 失败: 文件组 {rel or '.'} ({len(items)} 个)")
+        raise
+    stats.finish_many(rel or ".", [(rp, size) for _, _, size, rp in items], start_ts)
+
+
 async def upload(backend, groups, total_files, total_bytes, done, state_f, limit=1900 * 1024 * 1024,
-                 parallel=1, pin=True, max_files=0):
+                 parallel=1, pin=True, max_files=0, clean_pins=True, album_size=0):
     remaining = 0
     for rr, dd, ffs in groups:
         for ff in ffs:
@@ -244,6 +314,13 @@ async def upload(backend, groups, total_files, total_bytes, done, state_f, limit
     async def guarded(rel, directory, filename):
         async with sem:
             return await upload_file(backend, rel, directory, filename, stats, limit)
+
+    async def guarded_album(rel, directory, filenames):
+        async with sem:
+            return await upload_album(backend, rel, directory, filenames, stats, limit)
+
+    album_size = max(0, min(int(album_size or 0), 10))
+    log("文件组: " + (f"每 {album_size} 个同目录文件一组（Telegram 上限 10）" if album_size >= 2 else "关闭"))
 
     for rel, d, files in groups:
         if stats.stop_event.is_set():
@@ -262,11 +339,47 @@ async def upload(backend, groups, total_files, total_bytes, done, state_f, limit
                     log(f"已置顶目录标记: {text}")
                 except Exception as e:
                     log(f"置顶失败({type(e).__name__}: {str(e)[:120]})，继续上传")
-        tasks = [asyncio.create_task(guarded(rel, d, f)) for f in files]
+        tasks = []
+        if album_size >= 2:
+            pending = []
+            for f in files:
+                rp = os.path.join(rel, f) if rel else f
+                if ("file:" + rp) not in done:
+                    pending.append(f)
+            normal = [f for f in pending
+                      if os.path.getsize(os.path.join(d, f)) <= limit]
+            big = [f for f in pending
+                   if os.path.getsize(os.path.join(d, f)) > limit]
+            planned = 0
+            for i in range(0, len(normal), album_size):
+                chunk = normal[i:i + album_size]
+                if max_files:
+                    room = max_files - stats.new_files - planned
+                    if room <= 0:
+                        break
+                    chunk = chunk[:room]
+                if len(chunk) >= 2:
+                    tasks.append(asyncio.create_task(guarded_album(rel, d, chunk)))
+                else:
+                    for f in chunk:
+                        tasks.append(asyncio.create_task(guarded(rel, d, f)))
+                planned += len(chunk)
+            for f in big:
+                tasks.append(asyncio.create_task(guarded(rel, d, f)))
+        else:
+            tasks = [asyncio.create_task(guarded(rel, d, f)) for f in files]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
                 raise result
         if stats.max_reached:
             break
+    if clean_pins and not stats.max_reached and not stats.stop_event.is_set():
+        cleanup = getattr(backend, "cleanup_pins", None)
+        if cleanup:
+            try:
+                removed, total = await cleanup()
+                log(f"清理步骤完成（当前不执行自动清理）: {removed}/{total} 条")
+            except Exception as e:
+                log(f"清理置顶失败({type(e).__name__}: {str(e)[:160]})，不影响上传结果")
     return stats.new_files

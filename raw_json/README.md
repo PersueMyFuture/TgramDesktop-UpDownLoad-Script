@@ -13,7 +13,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `raw_td.py` | ctypes 封装：请求/响应、登录、代理、发送文本/文档、历史枚举、文件下载 |
+| `raw_td.py` | ctypes 封装：请求/响应、登录、代理、发送文本/文档/文件组（相册）、历史枚举、文件下载 |
 | `upload_core.py` | 与传输层无关的上传业务：扫描目录、📁 目录标记、分卷、状态、进度 |
 | `upload_raw.py` | 上传 CLI + RawBackend |
 | `shutdown_guard.py` | 上传完成后的关机倒计时窗口 |
@@ -107,10 +107,12 @@ cd raw_json
 - `--max-files N`：本轮最多上传多少个完整文件，便于试跑。
 - `--dry-run`：只扫描/统计，不连接 Telegram。
 - `--no-pin`：不置顶每个 📁 目录标记。
+- `--album-size N`：把同一目录的普通文件按 N 个一组发成 Telegram 文件组（相册），默认 10，可用 2-10；`0/1` 关闭。每组 2-10 条；超过 `--limit` 的大文件仍单独分卷。相册由 Telegram 一次性发送，已经发过的单条消息不能事后合并，只能重新上传。
+- `--no-clean-pins`、`--clean-pins-scope`、`--clean-pins-mode`：保留参数兼容，但**当前实际不执行自动清理**，不会取消置顶，也不会删除目录标记。置顶通知气泡请用单独的清理脚本确认后处理。
 - `--shutdown`：全部完成后弹出 60 秒倒计时窗口，窗口内可取消；`--shutdown-delay N` 可改秒数。没有图形会话/zenity 时跳过自动关机。
 - `--thread-id 44040192`：兼容旧参数，等价于 `--topic 42`（`thread_id >> 20`）。
 
-上传行为与 `tdlib_uploader` 一致：目录之间串行；同一目录内最多 `--parallel` 个文件并发；每个目录先发 `📁 path`；大文件先切分卷再逐卷发送，发完删除临时卷；状态文件支持断点续传。
+上传行为与 `tdlib_uploader` 一致：目录之间串行；同一目录内最多 `--parallel` 个普通任务并发；每个目录先发 `📁 path`；启用 `--album-size` 时，同目录普通文件按 2-10 条一组发相册，组内顺序即扫描/文件顺序；大文件先切分卷再逐卷发送，发完删除临时卷；状态文件支持断点续传。上传结束后**不自动取消置顶、不删除目录标记**；需要清理置顶通知气泡时，用独立脚本先确认目标再执行。
 
 ## 连接与登录
 
@@ -124,7 +126,7 @@ cd raw_json
 两个脚本都支持同名环境变量，优先级低于显式 CLI：
 
 ```
-TG_SRC TG_CHAT TG_TOPIC TG_STATE TG_PART_DIR
+TG_SRC TG_CHAT TG_TOPIC TG_STATE TG_PART_DIR TG_ALBUM
 TG_TDLIB_DATA TG_TDLIB_LIB TG_DB_KEY
 TG_API_ID TG_API_HASH TG_PHONE TG_2FA TG_CODE_FILE
 TG_PROXY TG_TDLIB_LOG TG_PART_LIMIT TG_PARALLEL
