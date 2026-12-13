@@ -98,6 +98,23 @@ TDLib 两个版本默认使用 aiotdlib 自带的 libtdjson（TDLib 1.8.46）。
 
 从 GitHub 的 ZIP 下载解压后，如果 run.sh 提示权限不够，用 bash run.sh 启动，或执行 chmod +x run.sh。
 
+## 运行日志
+
+四个工具默认只把日志打印到终端，不会自动创建日志文件。要保存日志，启动时自己重定向 stdout/stderr：
+
+    # 以 uploader 为例；其他工具换成自己的参数即可
+    cd uploader
+    ./run.sh --src /data/photos --chat me > run.log 2>&1
+
+**日志保存在哪里、文件名叫什么，完全由这条重定向命令决定，工具本身不指定。** 上例中 `> run.log` 会在执行命令时的当前目录生成 `run.log`，即 `uploader/run.log`；如果先 `cd` 到别的目录再执行，或者把目标写成绝对路径，日志就跟着那个路径走。
+
+- 换文件名或目录：直接改重定向目标，例如 `> /data/logs/tg-upload-20261214.log 2>&1`。
+- `2>&1` 把 stderr 也写进同一个文件，避免只留下 stdout、丢掉错误信息。
+- 想同时在终端看进度，用 `2>&1 | tee run.log`；`tee` 同样按当前目录和给定文件名写。
+- Windows 下可用 `run.bat ... > run.log 2>&1`；`tee` 不是 cmd 内置命令，需要时改用 PowerShell 的 `Tee-Object`。
+
+这个文件只是 shell 生成的普通文本，工具不会读取它，也不会自动上传它。断点续传仍写在 `upload_state.jsonl` / `download_state.jsonl` 等状态文件里，和运行日志是两回事。
+
 ## 常用参数
 
 上传：
