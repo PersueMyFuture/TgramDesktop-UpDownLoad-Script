@@ -131,6 +131,8 @@
 | TG_PARALLEL | --parallel | 同一目录内并发上传文件数（1-16）；目录之间串行 | 1 |
 | TG_RETRY | — | 单次发送失败重试次数 | 5 |
 | TG_RETRY_WAIT | — | 重试基础等待秒数 | 10 |
+| TG_RATE_RETRY | — | Telegram 限流（retry after）最多重试次数；不占用 TG_RETRY | 20 |
+| TG_RATE_MARGIN | — | 在 retry after 秒数上额外等待的秒数 | 3 |
 | TG_SKIP_HIDDEN | — | 1=跳过 . 开头的文件/目录 | 1 |
 | TG_PIN_MARKERS | --no-pin 取反 | 1=目录标记自动置顶，不取消旧置顶 | 1 |
 | TG_SHUTDOWN | --shutdown | 1=全部完成后弹窗倒计时关机 | 0 |
@@ -155,6 +157,7 @@
 5. --shutdown 时，只有全部文件完成才弹出 60 秒倒计时窗口，倒计时结束才关机，窗口内可点「取消本次关机」；--shutdown-delay 可改秒数，--max-files 提前结束时不会关机。
 6. 没有图形会话或没有 zenity 时跳过自动关机（避免无法取消）；无人值守可用 TG_SHUTDOWN_DIALOG=0 恢复无窗口倒计时。
 7. 不自动发目录树/清单；目录标记默认置顶，可用 --no-pin 关闭。需要目录树/清单请用 uploader/tg_upload.py。
+8. 遇到 `Too Many Requests: retry after N` 时，按服务端给出的 N 秒（再加 TG_RATE_MARGIN 和 0.5-1.5 秒抖动）等待后重试；同一进程内所有并发 worker 共享限流截止时间。限流重试单独计数，默认最多 20 次，不消耗 TG_RETRY；日志会打印实际等待秒数。
 
 ## 与 uploader/tg_upload.py 的关系
 
@@ -170,6 +173,7 @@
 - **Invalid message thread identifier**：--topic 填的是话题根消息 id，不是 TDLib 的 thread id；脚本会自动换算，若手工用 --thread-id 请填 TDLib 的值。
 - **消息跑到主聊天**：检查是否用了 --thread-id 覆盖成错误值，或 topic 是否属于目标会话。
 - **置顶失败**：普通私聊、权限不足或接口限流时会失败，不影响文件上传；日志会写“置顶失败”。
+- **Too Many Requests / retry after N**：脚本会严格按 retry after 等待（默认多等 3 秒并加抖动），不会再用固定等待提前重试；并发上传时若仍触发限流，所有 worker 会一起等待，限流重试最多 TG_RATE_RETRY 次。若仍频繁限流，降低 --parallel（例如 2 或 1）。
 - **database is locked / database disk image is malformed**：两个 TDLib 进程共用了同一 data 目录，或进程被强杀。停掉所有 TDLib 进程后重试；损坏时换一个 --data-dir 重新登录。
 - **登录验证码收不到**：确认 TG_PHONE；验证码通常发到已登录的 Telegram 客户端，不会发短信。
 - **上传很慢**：TDLib 仍然受账号和线路限速，非 Premium 账号通常只有几百 KB/s 到 1 MB/s，换 TDLib 不会突破账号侧上限。

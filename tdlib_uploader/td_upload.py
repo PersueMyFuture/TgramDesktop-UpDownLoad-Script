@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import sys
@@ -79,6 +80,11 @@ MAX_FILES = 0
 DRY = False
 PIN = os.environ.get("TG_PIN_MARKERS", "1") != "0"
 PARALLEL = env_int("TG_PARALLEL", 1)
+RATE_RETRY = env_int("TG_RATE_RETRY", 20)
+RATE_MARGIN = env_int("TG_RATE_MARGIN", 3)
+
+# Shared flood-wait deadline across all concurrent upload workers.
+RATE_UNTIL = 0.0
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -272,18 +278,47 @@ async def pin_marker(c, chat_id, message, label):
     except Exception as e:
         log(f"置顶失败({type(e).__name__}: {str(e)[:120]})，继续上传")
 
+def parse_retry_after(exc):
+    m = re.search(r"retry after\s+(\d+)", str(exc), re.I)
+    return int(m.group(1)) if m else None
+
+
+async def wait_rate_gate():
+    """Wait until the shared Telegram flood-wait deadline has passed."""
+    while True:
+        delay = RATE_UNTIL - time.monotonic()
+        if delay <= 0:
+            return
+        await asyncio.sleep(min(delay, 30))
+
+
 async def retry_send(label, fn):
-    last = None
-    for attempt in range(RETRY):
+    """Retry a send, honoring Telegram's flood-wait (retry after N). """
+    global RATE_UNTIL
+    attempt = 0
+    rate_attempt = 0
+    while attempt < RETRY:
+        await wait_rate_gate()
         try:
             return await fn()
         except Exception as e:
-            last = e
-            log(f"{label} 失败({type(e).__name__}: {str(e)[:160]})，{RETRY_WAIT}s 后重试 {attempt + 1}/{RETRY}")
-            if attempt == RETRY - 1:
+            retry_after = parse_retry_after(e)
+            if retry_after is not None:
+                rate_attempt += 1
+                if rate_attempt > RATE_RETRY:
+                    log(f"{label} 限流重试已达上限 {RATE_RETRY}")
+                    raise
+                wait_s = retry_after + RATE_MARGIN + random.uniform(0.5, 1.5)
+                RATE_UNTIL = max(RATE_UNTIL, time.monotonic() + wait_s)
+                log(f"{label} 触发限流(retry after {retry_after}s)，等待 {wait_s:.1f}s 后重试（限流 {rate_attempt}/{RATE_RETRY}）")
+                continue
+            attempt += 1
+            wait_s = RETRY_WAIT * attempt
+            log(f"{label} 失败({type(e).__name__}: {str(e)[:160]})，{wait_s}s 后重试 {attempt}/{RETRY}")
+            if attempt >= RETRY:
                 raise
-            await asyncio.sleep(RETRY_WAIT * (attempt + 1))
-    raise last
+            await asyncio.sleep(wait_s)
+    raise RuntimeError(f"{label} 重试次数用尽")
 
 def parse_chat_spec(spec):
     spec = (spec or "").strip()
@@ -306,15 +341,27 @@ def parse_chat_spec(spec):
 
 async def resolve_chat(c, spec):
     parsed = parse_chat_spec(spec)
-    if parsed == "me":
-        me = await c.api.get_me()
-        chat = await c.get_chat(me.id, force_update=True)
-    elif isinstance(parsed, str) and parsed.startswith("@"):
-        chat = await c.api.search_public_chat(username=parsed[1:])
-    else:
-        chat = await c.get_chat(parsed, force_update=True)
-    log(f"目标会话: {chat.id} {getattr(chat, 'title', '')}")
-    return chat.id
+    log(f"解析目标会话: {spec!r} -> {parsed!r}")
+    last = None
+    for attempt in range(4):
+        try:
+            if parsed == "me":
+                me = await c.api.get_me()
+                chat = await c.get_chat(me.id, force_update=True)
+            elif isinstance(parsed, str) and parsed.startswith("@"):
+                chat = await c.api.search_public_chat(username=parsed[1:])
+            else:
+                chat = await c.api.get_chat(parsed)
+            log(f"目标会话: {chat.id} {getattr(chat, 'title', '')}")
+            return chat.id
+        except Exception as e:
+            last = e
+            msg = str(e)
+            if "Chat not found" not in msg or attempt == 3:
+                raise
+            log(f"会话尚未同步（{msg[:80]}），{3}s 后重试 {attempt + 1}/4")
+            await asyncio.sleep(3)
+    raise last
 
 def build_proxy():
     host = os.environ.get("TG_PROXY_HOST", "").strip()
